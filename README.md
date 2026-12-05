@@ -16,7 +16,7 @@ python3 scripts/install_ui_skill.py --project "/研发仓库的绝对路径"
 
 ## 初版完成后：按 Figma 修复
 
-使用 [ui-implementation Skill](.agents/skills/ui-implementation/SKILL.md) 对照已运行页面做还原修复。动代码前读取目标页面的 Figma Comment、Annotation 和 Measurement；递归清点页面、模块、容器与元素，并记录固定/Hug/Fill、Auto Layout、约束、间距和裁切等属性。每个节点都要进入清单或记录无法读取/排除原因，不能静默漏项。只按设计及已确认的项目资料修复，不补造内容或样式。
+使用 [ui-implementation Skill](.agents/skills/ui-implementation/SKILL.md) 对照已运行页面做还原修复。动代码前读取目标页面的 Figma Comment、Annotation 和 Measurement；递归清点页面、模块、容器与元素，并记录固定/Hug/Fill、Auto Layout、约束、间距和裁切等属性。每个节点都要进入清单或记录无法读取/排除原因，不能静默漏项。实现遵循代码优先；复杂插画、纹理等代码难以还原的强视觉素材，先查 UI 在设计链接中整理的切图并核对来源与透明边缘。只按设计及已确认的项目资料修复，不补造内容或样式。
 
 修复前后按相同设备、视口、数据和状态采集实际运行快照。无法修复的项目登记在 UI 验收表，最终验收的新问题追加到同一张表。验收规则见 [ui-acceptance Skill](.agents/skills/ui-acceptance/SKILL.md)。
 
