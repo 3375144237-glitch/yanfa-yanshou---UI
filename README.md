@@ -1,10 +1,8 @@
-# 按设计开发，完成后验收
+# 由页面初版到逐项还原修复
 
-面向 iOS、Android、鸿蒙原生 App，也支持 Web/H5。先把实现规则装进研发仓库，AI 在写页面前读设计和项目约束，直接按依据实现。页面可运行后，再用独立验收流程核对效果。
+本仓库适用于 iOS、Android、鸿蒙原生 App、跨端应用和 Web/H5。先由项目原有 AI 页面生成流程产出初版并运行；然后使用本仓库的 UI Skill 逐页读取设计、记录初始状态、修复有依据的偏差，最后独立验收。Skill 不接管初版生成，也不以修复后的页面替代初始基线。
 
-本仓库从只读参考 [codex-UI-acceptance](https://github.com/3375144237-glitch/codex-UI-acceptance) 迁移基础工具，研发版改动仅在本仓库维护。
-
-## 开工前：把规则装进研发仓库
+## 准备：把规则装进研发仓库
 
 克隆本仓库后，在工具仓库目录运行（只需 Python 3.9+，此步骤不安装采集依赖）：
 
@@ -14,17 +12,28 @@ python3 scripts/install_ui_skill.py --project "/研发仓库的绝对路径"
 
 命令把 [ui-implementation](.agents/skills/ui-implementation/SKILL.md) 装到研发仓库的 `.agents/skills/`，并在 Codex 当前读取的根规则文件（`AGENTS.md` 或非空的 `AGENTS.override.md`）加入必读入口，保留原有规则。相同内容可重复运行；遇到不同的同名 Skill 或已编辑的安装区块时会停止，提示人工合并。团队将这些项目规则纳入版本管理后，后续任务可以复用。
 
-在研发仓库启动新的 Codex 任务，提供 Figma 链接和目标端，例如：
+安装只让规则在目标研发仓库可用，不会自动修改页面。先按现有生成流程完成页面初版和正常运行，保留源码版本或构建标识；若在同一任务中完成生成与提升，也必须先保存可运行初版，再进入 Skill 修复阶段。
 
-> 按这个 Figma 画板实现 iOS、Android、鸿蒙的课程详情页。先按项目的 UI 实现规则确认各端依据，再开始写代码。
+## 初版完成后：按 Figma 修复
 
-AI 先确定设计节点、约束、资源和对应组件；缺少关键依据时先说明缺口，不猜测数值或替代素材。开发阶段只需完成产品代码与正常构建、运行。
+使用 [ui-implementation Skill](.agents/skills/ui-implementation/SKILL.md) 对照已运行页面做还原修复。动代码前读取目标页面的 Figma Comment、Annotation 和 Measurement；递归清点页面、模块、容器与元素，并记录固定/Hug/Fill、Auto Layout、约束、间距和裁切等属性。每个节点都要进入清单或记录无法读取/排除原因，不能静默漏项。只按设计及已确认的项目资料修复，不补造内容或样式。
 
-## 最后一步：逐项验收
+修复前后按相同设备、视口、数据和状态采集实际运行快照。无法修复的项目登记在 UI 验收表，最终验收的新问题追加到同一张表。验收规则见 [ui-acceptance Skill](.agents/skills/ui-acceptance/SKILL.md)。
 
-只有全部目标页面和最后一个实现步骤完成、页面可运行后才开始验收，执行 [ui-acceptance Skill](.agents/skills/ui-acceptance/SKILL.md)。无需用户提供设备截图；验收方从研发代码确认页面、状态和运行方式，自行启动/连接目标页面并采集实际证据。逐页、逐模块、逐元素一对一核对，不抽样；只验收时不修改产品代码。缺少代码访问、设计依据或运行环境时，将受影响范围标为未验收。
+## 最后一步：验收并交付
 
-最终验收问题表固定为“设备、截图、问题描述、优先级、验收状态、备注”六列；无差异页面和未验收范围另列覆盖汇总。`--xlsx` 输出机器检查与覆盖明细，作为证据附件，不替代固定格式的最终问题表。
+最终验收逐页、逐模块、逐元素核对，包括修复和未修改区域；不抽样。无需用户提供截图，由验收方从源码运行并采集证据。缺少代码、设计依据或运行条件的范围标为未验收。
+
+最终交付修复后的页面和两张可关联的表：
+
+- **UI 验收表**：修复阶段未解决的问题与最终验收新发现共用。表头为“具体位置、对应模块、问题描述、问题ID、发现阶段、设备、截图、优先级、验收状态、备注”。
+- **已修复内容表**：表头为“未修复前、修复后、修复问题描述”；两张快照在相同条件下采集，描述列写问题 ID、代码位置、设计值、前后实测值和误差变化，并关联最终验收状态。
+
+| 未修复前 | 修复后 | 修复问题描述 |
+|---|---|---|
+| 修复前快照证据 | 修复后快照证据 | 问题 ID、代码位置、设计/实测值及最终验收状态 |
+
+逐节点设计清单、前后快照、表格和机器报告保存在项目约定的本地输出目录；具体项目内容和截图不放进本仓库规则文档或 Git 提交。
 
 | 入口 | 需要 | 自动采集 | 边界 |
 |---|---|---|---|
@@ -43,15 +52,15 @@ npm ci
 npm run browser:install
 ```
 
-在项目中复制 [原生配置](examples/native-review.json) 或 [Web 配置](examples/web-review.json) 为 `config/页面.local.json`，填入实际 Figma 链接和运行入口。原生示例是 Android Appium；iOS 需核对坐标单位后修改平台字段，鸿蒙优先按[统一快照规范](docs/接入与快照规范.md)接入。相对路径按配置文件所在目录解析。示例中的链接和会话 ID 必须替换。
+在项目中复制 [原生配置](examples/native-review.json) 或 [Web 配置](examples/web-review.json) 为 `config/<用例名>.local.json`，填入实际 Figma 链接和运行入口。原生示例基于既有 Appium 会话；不同平台须核对坐标单位，鸿蒙优先按[统一快照规范](docs/接入与快照规范.md)接入。相对路径按配置文件所在目录解析。示例中的链接和会话 ID 必须替换。
 
 Figma REST 使用本机环境变量 `FIGMA_TOKEN`，需要文件内容和评论读取权限。也支持由现有 Figma MCP 导出统一快照，不依赖某个人电脑里的私有脚本。令牌、浏览器 storage state、设备会话和产物不提交 Git。
 
 ```bash
-.venv/bin/python scripts/yanfa_review.py check --config config/课程页.local.json
-.venv/bin/python scripts/yanfa_review.py check --config config/课程页.local.json --xlsx
-.venv/bin/python scripts/yanfa_review.py check --config config/课程页.local.json --previous outputs/上一轮/review.json
-.venv/bin/python scripts/yanfa_review.py check --config config/课程页.local.json --previous outputs/上一轮/review.json --only 1:23,1:24
+.venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json
+.venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json --xlsx
+.venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json --previous <前一轮/review.json>
+.venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json --previous <前一轮/review.json> --only <节点ID列表>
 ```
 
 默认每轮创建独立目录；`--out` 指向不存在的新目录。使用 `--strict`：确认差异退出 1，执行错误退出 2，检查覆盖不足退出 3，否则退出 0。未启用时，正常完成验收采集即退出 0，调用方仍应阅读结果中的确认程度和覆盖状态。
