@@ -105,7 +105,7 @@ try {
   await page.screenshot({path:path.join(config.output,'actual-source.png'),fullPage,animations:'disabled'});
   const after = await capture();
   if (JSON.stringify(before)!==JSON.stringify(after)) throw new Error('PAGE_NOT_READY');
-  before.environment={browser:browser.version(),dpr:config.dpr??1,locale:config.locale??'zh-CN',
+  before.environment={device:config.device??'unspecified',browser:browser.version(),dpr:config.dpr??1,locale:config.locale??'zh-CN',
     timezone:config.timezone??'Asia/Shanghai',color_scheme:config.color_scheme??'light',
     viewport:config.viewport,full_page:fullPage,
     page_identity:createHash('sha256').update(JSON.stringify({url:page.url(),ready_selector:config.ready_selector,actions:config.actions??[]})).digest('hex')};

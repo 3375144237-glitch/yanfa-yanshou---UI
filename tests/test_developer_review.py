@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageDraw
 from openpyxl import load_workbook
 
 from scripts.install_ui_skill import install
@@ -229,12 +229,13 @@ class FigmaTests(unittest.TestCase):
 
     def test_branch_url_and_hidden_descendants(self):
         self.assertEqual(parse_figma_url("https://www.figma.com/design/FILE/branch/BRANCH/Title?node-id=1-2"),("BRANCH","1:2"))
-        frame={"id":"1","type":"FRAME","absoluteBoundingBox":{"x":100,"y":50,"width":720,"height":1280},"children":[
+        frame={"id":"1","name":"screen","type":"FRAME","absoluteBoundingBox":{"x":100,"y":50,"width":720,"height":1280},"children":[
             {"id":"2","name":"hidden","type":"FRAME","visible":False,"children":[{"id":"3","type":"TEXT"}]},
             {"id":"4","name":"title","type":"TEXT","absoluteBoundingBox":{"x":132,"y":70,"width":200,"height":40},
              "characters":"Title","style":{"fontSize":40,"fontWeight":500},"annotations":[{"label":"fixed"}]}]}
         elements,annotations,ids=flatten_frame(frame,"FILE",0.5)
         self.assertEqual([e["id"] for e in elements],["4"])
+        self.assertEqual(elements[0]["path"], "screen / title")
         self.assertEqual(elements[0]["bbox"]["x"],16)
         self.assertEqual(elements[0]["style"]["font_size"],20)
         self.assertEqual(annotations[0]["node_id"],"4")
@@ -278,7 +279,7 @@ class InstallationTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
-    def test_check_cli_outputs_json_and_evidence_without_html_or_excel(self):
+    def test_check_cli_outputs_json_excel_and_local_evidence_by_default(self):
         case, design, actual = snapshots()
         actual["elements"][0]["bbox"]["x"] += 8
         with tempfile.TemporaryDirectory() as folder:
@@ -299,9 +300,36 @@ class ReportTests(unittest.TestCase):
             review = output / "review.json"
             self.assertEqual(Path(json.loads(stdout.getvalue())["review"]), review.resolve())
             finding = json.loads(review.read_text(encoding="utf-8"))["findings"][0]
-            self.assertTrue((output / finding["evidence"]).is_file())
+            evidence_path = output / finding["evidence"]
+            self.assertTrue(evidence_path.is_file())
+            with Image.open(evidence_path) as evidence_image:
+                self.assertLess(evidence_image.height, 640)
             self.assertFalse(list(output.rglob("*.html")))
-            self.assertFalse(list(output.rglob("*.xlsx")))
+            workbook = load_workbook(output / "issues.xlsx")
+            self.assertEqual([workbook["验收记录"].cell(1, col).value for col in range(1, 7)],
+                             ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"])
+
+    def test_missing_screenshot_is_marked_unverified(self):
+        case, design, actual = snapshots()
+        actual["elements"][0]["bbox"]["x"] += 8
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, snapshot in (("design", design), ("actual", actual)):
+                (root / f"{name}.json").write_text(json.dumps(snapshot), encoding="utf-8")
+                case[name] = {"snapshot": f"{name}.json"}
+            case["actual"]["type"] = "snapshot"
+            config = root / "case.json"
+            config.write_text(json.dumps(case), encoding="utf-8")
+            output = root / "acceptance"
+            review_cli(["check", "--config", str(config), "--out", str(output)])
+            result = json.loads((output / "review.json").read_text(encoding="utf-8"))
+            self.assertFalse(result["coverage"]["visual_evidence_complete"])
+            self.assertFalse(result["coverage"]["complete"])
+            self.assertTrue(any("截图证据未采集" in warning for warning in result["warnings"]))
+            self.assertFalse(result["coverage"]["device_complete"])
+            sheet = load_workbook(output / "issues.xlsx")["验收记录"]
+            self.assertEqual(sheet["B2"].value, "未采集")
+            self.assertIn("来源截图：未采集", sheet["C2"].value)
 
     def test_optional_excel_preserves_evidence_and_does_not_execute_formulas(self):
         case,d,a=snapshots()
@@ -314,10 +342,48 @@ class ReportTests(unittest.TestCase):
             export(r,p,image,image,xlsx=True)
             self.assertFalse(list(p.rglob("*.html")))
             self.assertTrue((p/"review.json").exists())
-            sheet=load_workbook(p/"issues.xlsx")["问题汇总"]
-            self.assertNotEqual(sheet["N2"].data_type,"f")
-            self.assertTrue(sheet["N2"].value.startswith("'="))
+            workbook=load_workbook(p/"issues.xlsx")
+            sheet=workbook["验收记录"]
+            self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
+                             ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"])
+            self.assertNotEqual(sheet["F2"].data_type,"f")
+            self.assertTrue(sheet["F2"].value.startswith("'="))
+            self.assertTrue(sheet["C2"].value.startswith("[UI-"))
+            self.assertIn("· 来源截图：evidence/", sheet["C2"].value)
+            self.assertIn("8 logical_px", sheet["C2"].value)
+            self.assertEqual(sheet["D2"].value, "待评估")
+            self.assertEqual(sheet["E2"].value, "待修复")
             self.assertEqual(len(sheet._images),1)
+            self.assertEqual([workbook["问题详情"].cell(1, col).value for col in range(1, 11)],
+                             ["问题ID", "问题类别", "影响页面/状态", "本条证据页面/状态", "设计依据", "预期",
+                              "实际", "差异/测量", "修复建议", "证据图"])
+
+    def test_resolved_retest_exports_local_before_after_repair_record(self):
+        case, design, actual = snapshots()
+        actual["elements"][0]["bbox"]["x"] += 8
+        previous = compare(case, design, actual)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            before_session = root / "before"
+            before_session.mkdir()
+            before = Image.new("RGB", (360, 640), "white")
+            ImageDraw.Draw(before).rectangle((24, 100, 352, 280), fill="blue")
+            before.save(before_session / "actual.png")
+            actual["elements"][0]["bbox"]["x"] -= 8
+            result = compare(case, design, actual, previous)
+            self.assertEqual(result["retest"][0]["result"], "resolved")
+            after = Image.new("RGB", (360, 640), "white")
+            ImageDraw.Draw(after).rectangle((16, 100, 344, 280), fill="blue")
+            after_path = root / "actual.png"
+            after.save(after_path)
+            export(result, root / "after", after_path, after_path, xlsx=True,
+                   previous_session=before_session, actual_snapshot=actual)
+            workbook = load_workbook(root / "after" / "issues.xlsx")
+            sheet = workbook["已修复内容"]
+            self.assertEqual([sheet.cell(1, col).value for col in range(1, 4)],
+                             ["未修复前", "修复后", "修复问题描述"])
+            self.assertEqual(len(sheet._images), 2)
+            self.assertIn("同条件复验通过", sheet["C2"].value)
 
 
 if __name__=="__main__":

@@ -1,6 +1,6 @@
-# 由页面初版到逐项还原修复
+# 按设计稿实现或修复 UI 页面
 
-本仓库适用于 iOS、Android、鸿蒙原生 App、跨端应用和 Web/H5。先由项目原有 AI 页面生成流程产出初版并运行；然后使用本仓库的 UI Skill 逐页读取设计、记录初始状态、修复有依据的偏差，最后独立验收。Skill 不接管初版生成，也不以修复后的页面替代初始基线。
+本仓库适用于 iOS、Android、鸿蒙原生 App、跨端应用和 Web/H5。根据用户当前任务使用 UI Skill 实现或修复页面，并在实现完成后独立验收。安装 Skill 后不要求等待另一套页面生成流程；需要量化修复效果时，先留存可运行的改动前基线，缺少基线时不推算修复前数据。
 
 ## 准备：把规则装进研发仓库
 
@@ -12,11 +12,11 @@ python3 scripts/install_ui_skill.py --project "/研发仓库的绝对路径"
 
 命令把 [ui-implementation](.agents/skills/ui-implementation/SKILL.md) 装到研发仓库的 `.agents/skills/`，并在 Codex 当前读取的根规则文件（`AGENTS.md` 或非空的 `AGENTS.override.md`）加入必读入口，保留原有规则。相同内容可重复运行；遇到不同的同名 Skill 或已编辑的安装区块时会停止，提示人工合并。团队将这些项目规则纳入版本管理后，后续任务可以复用。
 
-安装只让规则在目标研发仓库可用，不会自动修改页面。先按现有生成流程完成页面初版和正常运行，保留源码版本或构建标识；若在同一任务中完成生成与提升，也必须先保存可运行初版，再进入 Skill 修复阶段。
+安装只让规则在目标研发仓库可用。页面实现、修复和验收的开始时机服从当前任务；若要量化某次修复效果，在相关改动开始前留存可运行页面的代码版本或构建标识。
 
-## 初版完成后：按 Figma 修复
+## 按 Figma 实现或修复
 
-使用 [ui-implementation Skill](.agents/skills/ui-implementation/SKILL.md) 对照已运行页面做还原修复。动代码前读取目标页面的 Figma Comment、Annotation 和 Measurement；递归清点页面、模块、容器与元素，并记录固定/Hug/Fill、Auto Layout、约束、间距和裁切等属性。每个节点都要进入清单或记录无法读取/排除原因，不能静默漏项。实现遵循代码优先；复杂插画、纹理等代码难以还原的强视觉素材，先查 UI 在设计链接中整理的切图并核对来源与透明边缘。只按设计及已确认的项目资料修复，不补造内容或样式。
+使用 [ui-implementation Skill](.agents/skills/ui-implementation/SKILL.md) 按 Figma 实现或修复页面。动手前读取目标页面的 Figma Comment、Annotation 和 Measurement；递归清点页面、模块、容器与元素，并记录固定/Hug/Fill、Auto Layout、约束、间距和裁切等属性。每个节点都要进入清单或记录无法读取/排除原因，不能静默漏项。实现遵循代码优先。需要强视觉素材时先查设计链接或研发项目里已经准备好的对应切图；不得从 UI 稿或整页画板截图里自行抠图、拼图或补画。素材缺失且无法用代码准确还原时，记录缺口。只按设计及已确认的项目资料制作或修复，不补造内容或样式。
 
 修复前后按相同设备、视口、数据和状态采集实际运行快照。无法修复的项目登记在 UI 验收表，最终验收的新问题追加到同一张表。验收规则见 [ui-acceptance Skill](.agents/skills/ui-acceptance/SKILL.md)。
 
@@ -26,14 +26,14 @@ python3 scripts/install_ui_skill.py --project "/研发仓库的绝对路径"
 
 最终交付修复后的页面和两张可关联的表：
 
-- **UI 验收表**：修复阶段未解决的问题与最终验收新发现共用。表头为“具体位置、对应模块、问题描述、问题ID、发现阶段、设备、截图、优先级、验收状态、备注”。
+- **UI 验收表**：修复阶段未解决的问题与最终验收新发现共用。主表完全沿用参考仓库的六列表头：“设备、截图、问题描述、优先级、修复状态、备注”。问题描述以 `[问题ID]` 开头，并按“页面/模块/元素的属性不一致：设计要求 X，实际为 Y，差值 Z。· 来源截图：路径”记录；未确认项写明原因，不冒充已确认差异。问题详情另放详情工作表。
 - **已修复内容表**：表头为“未修复前、修复后、修复问题描述”；两张快照在相同条件下采集，描述列写问题 ID、代码位置、设计值、前后实测值和误差变化，并关联最终验收状态。
 
 | 未修复前 | 修复后 | 修复问题描述 |
 |---|---|---|
 | 修复前快照证据 | 修复后快照证据 | 问题 ID、代码位置、设计/实测值及最终验收状态 |
 
-逐节点设计清单、前后快照、表格和机器报告保存在项目约定的本地输出目录；具体项目内容和截图不放进本仓库规则文档或 Git 提交。
+截图列和前后表只放对应元素或模块的局部裁片，不嵌入整页截图。完整运行截图可以作为本地采集源供核验，但不得代替局部问题证据。逐节点设计清单、前后快照、表格和机器报告保存在项目约定的本地输出目录；具体项目内容和截图不放进本仓库规则文档或 Git 提交。
 
 | 入口 | 需要 | 自动采集 | 边界 |
 |---|---|---|---|
@@ -58,10 +58,11 @@ Figma REST 使用本机环境变量 `FIGMA_TOKEN`，需要文件内容和评论�
 
 ```bash
 .venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json
-.venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json --xlsx
 .venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json --previous <前一轮/review.json>
 .venv/bin/python scripts/yanfa_review.py check --config config/<用例名>.local.json --previous <前一轮/review.json> --only <节点ID列表>
 ```
+
+每轮默认生成 `review.json`、局部证据和 `issues.xlsx`；`--xlsx` 作为旧命令的兼容参数保留。
 
 默认每轮创建独立目录；`--out` 指向不存在的新目录。使用 `--strict`：确认差异退出 1，执行错误退出 2，检查覆盖不足退出 3，否则退出 0。未启用时，正常完成验收采集即退出 0，调用方仍应阅读结果中的确认程度和覆盖状态。
 

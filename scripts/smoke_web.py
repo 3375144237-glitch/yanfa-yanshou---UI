@@ -43,7 +43,7 @@ class Handler(BaseHTTPRequestHandler):
 server=HTTPServer(("127.0.0.1",0),Handler)
 thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
 try:
-    base={"type":"web","url":f"http://127.0.0.1:{server.server_port}/reference","viewport":{"width":360,"height":640},"dpr":2,"ready_selector":"[data-state=ready]"}
+    base={"type":"web","url":f"http://127.0.0.1:{server.server_port}/reference","device":"test","viewport":{"width":360,"height":640},"dpr":2,"ready_selector":"[data-state=ready]"}
     if args.channel: base["channel"]=args.channel
     ref_dir=destination/"reference";ref_dir.mkdir()
     design,design_raw=collect_web(base,{},ref_dir,ROOT)

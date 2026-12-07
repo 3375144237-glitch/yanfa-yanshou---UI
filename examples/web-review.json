@@ -7,6 +7,7 @@
   },
   "actual": {
     "type": "web",
+    "device": "REPLACE_WITH_ACTUAL_TARGET_DEVICE",
     "url": "http://localhost:3000/course",
     "viewport": {
       "width": 360,

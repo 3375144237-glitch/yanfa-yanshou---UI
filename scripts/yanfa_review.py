@@ -58,10 +58,22 @@ def run_check(args):
     write_json(session / "actual.snapshot.json", actual)
     previous = read_json(args.previous) if args.previous else None
     result = compare(case, design, actual, previous)
-    export(result, session, design_image, actual_image, xlsx=args.xlsx)
+    missing_images = [label for label, image in (("设计", design_image), ("运行", actual_image)) if image is None]
+    result["coverage"]["visual_evidence_complete"] = not missing_images
+    environment = actual.get("environment", {})
+    device_complete = actual.get("platform") != "web" or bool(environment.get("device") and environment.get("device") != "unspecified")
+    result["coverage"]["device_complete"] = device_complete
+    if missing_images:
+        result["coverage"]["complete"] = False
+        result["warnings"].append("截图证据未采集：" + "、".join(missing_images) + "；对应范围未验收")
+    if not device_complete:
+        result["coverage"]["complete"] = False
+        result["warnings"].append("运行设备未声明：Web 验收配置需填写实际目标设备或平台；不能按视口推断")
+    export(result, session, design_image, actual_image, xlsx=True,
+           previous_session=Path(args.previous).resolve().parent if args.previous else None,
+           actual_snapshot=actual)
     summary = {"review": str(session / "review.json"), "findings": len(result["findings"]), "coverage": result["coverage"]}
-    if args.xlsx:
-        summary["xlsx"] = str(session / "issues.xlsx")
+    summary["xlsx"] = str(session / "issues.xlsx")
     print(json.dumps(summary, ensure_ascii=False))
     if args.strict:
         if any(f["status"] == "confirmed" for f in result["findings"]):
@@ -74,13 +86,13 @@ def run_check(args):
 def main(argv=None):
     parser=argparse.ArgumentParser(description="页面实现完成后的 UI 验收")
     sub=parser.add_subparsers(dest="command",required=True)
-    check=sub.add_parser("check",help="核对运行页面，生成 JSON 和截图证据")
+    check=sub.add_parser("check",help="核对运行页面，生成 JSON、验收台账和局部截图证据")
     check.add_argument("--config",required=True)
     check.add_argument("--out")
     check.add_argument("--previous",help="上一轮 review.json")
     check.add_argument("--only",help="仅复验指定设计节点 ID，逗号分隔")
     check.add_argument("--strict",action="store_true",help="已确认差异退出 1；覆盖不全退出 3")
-    check.add_argument("--xlsx",action="store_true",help="额外导出 Excel 验收汇总")
+    check.add_argument("--xlsx",action="store_true",help="兼容参数；Excel 验收台账默认生成")
     args=parser.parse_args(argv)
     try:
         return run_check(args)

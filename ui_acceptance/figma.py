@@ -37,11 +37,13 @@ def flatten_frame(frame, key, factor):
     origin = frame["absoluteBoundingBox"]
     elements, annotations, node_ids = [], [], set()
 
-    def visit(node, parent=None, visible=True):
+    def visit(node, parent=None, ancestors=(), visible=True):
         node_ids.add(node["id"])
         visible = visible and node.get("visible", True)
         if not visible:
             return
+        name = node.get("name", "")
+        path = (*ancestors, name) if name else ancestors
         for annotation in node.get("annotations", []):
             annotations.append({"node_id": node["id"], **annotation})
         box = node.get("absoluteBoundingBox")
@@ -72,12 +74,12 @@ def flatten_frame(frame, key, factor):
                         style[dest] = text_style[src] * factor
                 if text_style.get("fontWeight") is not None:
                     style["font_weight"] = text_style["fontWeight"]
-            elements.append({"id": node["id"], "name": node.get("name", ""), "type": node["type"],
+            elements.append({"id": node["id"], "name": name, "path": " / ".join(path), "type": node["type"],
                              "parent_id": parent, "bbox": bbox, "style": style,
                              "text": node.get("characters"),
                              "figma_url": f"https://www.figma.com/design/{key}?node-id={node['id'].replace(':', '-')}"})
         for child in node.get("children", []):
-            visit(child, node["id"], visible)
+            visit(child, node["id"], path, visible)
 
     visit(frame)
     return elements, annotations, node_ids

@@ -130,7 +130,9 @@ def compare(case, design, actual, previous=None):
             checks.append(check)
             if result == "fail":
                 status = "confirmed" if confirmed and not gaps else "candidate"
-                findings.append(dict(check, status=status, priority="P1" if prop == "presence" else "P2", workflow_status="待处理",
+                findings.append(dict(check, status=status, priority="待评估",
+                    workflow_status="待修复" if status == "confirmed" else "待确认", design_id=d["id"],
+                    element_path=d.get("path", d.get("name", d["id"])),
                     design_bbox=d["bbox"], actual_bbox=a["bbox"] if a else d["bbox"], actual_id=a["id"] if a else "未找到（框选为预期位置）",
                     figma_url=d.get("figma_url", ""), source_hint=rule.get("source", ""),
                     group=d.get("parent_id", d["id"]),
