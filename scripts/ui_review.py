@@ -21,7 +21,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.worksheet.datavalidation import DataValidation
 
 
-VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"]
+VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"]
 PRIORITIES = ["待评估", "P0", "P1", "P2", "P3"]
 STATUSES = ["待确认", "待修复", "修复中", "已修复", "不修复"]
 OVERLAY_ALIGNMENTS = ("left", "right", "center")

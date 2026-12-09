@@ -307,7 +307,7 @@ class ReportTests(unittest.TestCase):
             self.assertFalse(list(output.rglob("*.html")))
             workbook = load_workbook(output / "issues.xlsx")
             self.assertEqual([workbook["验收记录"].cell(1, col).value for col in range(1, 7)],
-                             ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"])
+                             ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"])
 
     def test_missing_screenshot_is_marked_unverified(self):
         case, design, actual = snapshots()
@@ -345,7 +345,7 @@ class ReportTests(unittest.TestCase):
             workbook=load_workbook(p/"issues.xlsx")
             sheet=workbook["验收记录"]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
-                             ["设备", "截图", "问题描述", "优先级", "修复状态", "备注"])
+                             ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"])
             self.assertNotEqual(sheet["F2"].data_type,"f")
             self.assertTrue(sheet["F2"].value.startswith("'="))
             self.assertTrue(sheet["C2"].value.startswith("[UI-"))
