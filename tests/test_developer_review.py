@@ -298,7 +298,10 @@ class ReportTests(unittest.TestCase):
                 result = review_cli(["check", "--config", str(config), "--out", str(output), "--strict"])
             self.assertEqual(result, 1)
             review = output / "review.json"
-            self.assertEqual(Path(json.loads(stdout.getvalue())["review"]), review.resolve())
+            summary = json.loads(stdout.getvalue())
+            self.assertEqual(Path(summary["review"]), review.resolve())
+            self.assertEqual(Path(summary["repaired_issues_xlsx"]), (output / "已修复问题记录.xlsx").resolve())
+            self.assertEqual(summary["automatic_resolved_retest_count"], 0)
             finding = json.loads(review.read_text(encoding="utf-8"))["findings"][0]
             evidence_path = output / finding["evidence"]
             self.assertTrue(evidence_path.is_file())
@@ -354,6 +357,16 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(sheet["D2"].value, "待评估")
             self.assertEqual(sheet["E2"].value, "待修复")
             self.assertEqual(len(sheet._images),1)
+            self.assertNotIn("已修复问题记录", workbook.sheetnames)
+            repair_workbook = load_workbook(p/"已修复问题记录.xlsx")
+            repair_sheet = repair_workbook["已修复问题记录"]
+            self.assertEqual([repair_sheet.cell(1, col).value for col in range(1, 7)],
+                             ["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
+            self.assertEqual(repair_sheet.max_row, 1)
+            self.assertEqual(repair_workbook["修复统计"]["B2"].value,
+                             "=COUNTA('已修复问题记录'!A2:A1048576)")
+            self.assertEqual(repair_workbook["修复统计"]["B3"].value,
+                             '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
             self.assertEqual([workbook["问题详情"].cell(1, col).value for col in range(1, 11)],
                              ["问题ID", "问题类别", "影响页面/状态", "本条证据页面/状态", "设计依据", "预期",
                               "实际", "差异/测量", "修复建议", "证据图"])
@@ -378,12 +391,43 @@ class ReportTests(unittest.TestCase):
             after.save(after_path)
             export(result, root / "after", after_path, after_path, xlsx=True,
                    previous_session=before_session, actual_snapshot=actual)
-            workbook = load_workbook(root / "after" / "issues.xlsx")
-            sheet = workbook["已修复内容"]
-            self.assertEqual([sheet.cell(1, col).value for col in range(1, 4)],
-                             ["未修复前", "修复后", "修复问题描述"])
+            acceptance = load_workbook(root / "after" / "issues.xlsx")
+            self.assertNotIn("已修复问题记录", acceptance.sheetnames)
+            self.assertEqual(acceptance["遗留问题复验"].max_row, 1)
+            workbook = load_workbook(root / "after" / "已修复问题记录.xlsx")
+            sheet = workbook["已修复问题记录"]
+            self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
+                             ["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
+            self.assertEqual(sheet["E2"].value, "已修复")
+            self.assertIn("card", sheet["A2"].value)
+            self.assertIn("[UI-", sheet["D2"].value)
             self.assertEqual(len(sheet._images), 2)
-            self.assertIn("同条件复验通过", sheet["C2"].value)
+            self.assertIn("同条件复验通过", sheet["D2"].value)
+            self.assertEqual(workbook["修复统计"]["B4"].value, 1)
+            self.assertIsNone(sheet["F2"].value)
+
+    def test_missing_before_evidence_stays_pending_and_out_of_repaired_count(self):
+        case, design, actual = snapshots()
+        actual["elements"][0]["bbox"]["x"] += 8
+        previous = compare(case, design, actual)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            before_session = root / "before"
+            before_session.mkdir()
+            actual["elements"][0]["bbox"]["x"] -= 8
+            current_image = root / "actual.png"
+            Image.new("RGB", (360, 640), "white").save(current_image)
+            output = root / "after"
+            export(compare(case, design, actual, previous), output, current_image, current_image, xlsx=True,
+                   previous_session=before_session, actual_snapshot=actual)
+            workbook = load_workbook(output / "已修复问题记录.xlsx")
+            sheet = workbook["已修复问题记录"]
+            self.assertEqual(sheet["E2"].value, "待验证")
+            self.assertIn("缺少修复前局部截图证据", sheet["F2"].value)
+            self.assertEqual(workbook["修复统计"]["B2"].value,
+                             "=COUNTA('已修复问题记录'!A2:A1048576)")
+            self.assertEqual(workbook["修复统计"]["B3"].value,
+                             '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
 
 
 if __name__=="__main__":

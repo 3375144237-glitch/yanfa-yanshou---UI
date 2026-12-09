@@ -74,6 +74,9 @@ def run_check(args):
            actual_snapshot=actual)
     summary = {"review": str(session / "review.json"), "findings": len(result["findings"]), "coverage": result["coverage"]}
     summary["xlsx"] = str(session / "issues.xlsx")
+    summary["repaired_issues_xlsx"] = str(session / "已修复问题记录.xlsx")
+    summary["automatic_resolved_retest_count"] = len({item.get("id") for item in result.get("retest", [])
+                                                       if item.get("result") == "resolved" and item.get("id")})
     print(json.dumps(summary, ensure_ascii=False))
     if args.strict:
         if any(f["status"] == "confirmed" for f in result["findings"]):

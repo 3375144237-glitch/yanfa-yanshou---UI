@@ -161,6 +161,11 @@ def _repair_rows(result, previous_session, actual_image, actual_snapshot, eviden
         if actual_image and runtime and runtime.get("bbox"):
             after_path = _crop_actual(actual_image, runtime["bbox"], actual_snapshot.get("viewport"),
                                       evidence_dir / f"{issue_id}-after.png")
+        note_parts = []
+        if before_path is None:
+            note_parts.append("缺少修复前局部截图证据")
+        if after_path is None:
+            note_parts.append("缺少修复后局部截图证据")
         if before_path is None or after_path is None:
             description = f"[{issue_id}] 同条件复验状态为已解决，但前后局部截图不完整；缺少的证据需补采。"
         else:
@@ -171,7 +176,11 @@ def _repair_rows(result, previous_session, actual_image, actual_snapshot, eviden
             source = old.get("source_hint") or "源码位置未登记"
             description = (f"[{issue_id}] {old.get('element_path') or old.get('element') or retest.get('element')}的{prop}："
                            f"设计要求{expected}，修复前{before}，修复后{after}；源码位置：{source}；同条件复验通过。")
-        rows.append({"id": issue_id, "before": before_path, "after": after_path, "description": description})
+        element = old.get("element_path") or old.get("element") or retest.get("element") or "未定位元素"
+        position = " / ".join(value for value in (result.get("case"), result.get("state"), _device_name(result), element) if value)
+        rows.append({"id": issue_id, "position": position, "before": before_path, "after": after_path,
+                     "description": description, "status": "已修复" if not note_parts else "待验证",
+                     "note": "；".join(note_parts)})
     return rows
 
 
@@ -189,11 +198,12 @@ def export(result, session, design_image=None, actual_image=None, *, xlsx=False,
     (session / "suggested-mappings.json").write_text(json.dumps(result["suggested_mappings"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if xlsx:
         repairs = _repair_rows(result, previous_session, actual_image, actual_snapshot or {}, evidence_dir)
-        write_xlsx(result, session / "issues.xlsx", images, repairs)
+        write_xlsx(result, session / "issues.xlsx", images)
+        write_repair_xlsx(result, session / "已修复问题记录.xlsx", repairs)
 
 
-def _add_table_style(sheet):
-    header_fill = PatternFill("solid", fgColor="263746")
+def _add_table_style(sheet, header_color="263746"):
+    header_fill = PatternFill("solid", fgColor=header_color)
     header_font = Font(color="FFFFFF", bold=True)
     thin_gray = Side(style="thin", color="D5DCE2")
     for cell in sheet[1]:
@@ -210,7 +220,54 @@ def _add_table_style(sheet):
     sheet.auto_filter.ref = sheet.dimensions
 
 
-def write_xlsx(result, destination, images, repairs=None):
+def write_repair_xlsx(result, destination, repairs):
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "已修复问题记录"
+    sheet.append(["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
+    seen = set()
+    unique_repairs = []
+    for repair in repairs:
+        issue_id = repair.get("id")
+        if not issue_id or issue_id in seen:
+            continue
+        seen.add(issue_id)
+        unique_repairs.append(repair)
+    for row_index, repair in enumerate(unique_repairs, 2):
+        sheet.append([safe_cell(repair.get("position")), "", "", safe_cell(repair.get("description")),
+                      safe_cell(repair.get("status") or "待验证"), safe_cell(repair.get("note", ""))])
+        for column, key in ((2, "before"), (3, "after")):
+            path = repair.get(key)
+            if path and Path(path).is_file():
+                image = SheetImage(str(path))
+                scale = min(240 / image.width, 120 / image.height, 1)
+                image.width = max(1, int(image.width * scale))
+                image.height = max(1, int(image.height * scale))
+                sheet.add_image(image, f"{get_column_letter(column)}{row_index}")
+            else:
+                sheet.cell(row_index, column, "缺少局部截图证据")
+        sheet.row_dimensions[row_index].height = 92
+    _add_table_style(sheet, header_color="B6B6FF")
+    for column, width in {"A": 34, "B": 36, "C": 36, "D": 74, "E": 16, "F": 38}.items():
+        sheet.column_dimensions[column].width = width
+
+    summary = workbook.create_sheet("修复统计")
+    summary.append(["统计项", "数量/说明"])
+    summary.append(["已登记修复项数", "=COUNTA('已修复问题记录'!A2:A1048576)"])
+    summary.append(["已修复项数", '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")'])
+    summary.append(["自动复验确认数", len(unique_repairs)])
+    summary.append(["页面/状态", safe_cell(f"{result.get('case')} / {result.get('state')}")])
+    summary.append(["统计说明", "主表每个稳定问题 ID 只保留一行；实现 Skill 应补录未被自动复验覆盖的修复项。缺少证据或复测时不得填为已修复。"])
+    _add_table_style(summary)
+    summary.column_dimensions["A"].width = 28
+    summary.column_dimensions["B"].width = 96
+    workbook.calculation.fullCalcOnLoad = True
+    workbook.calculation.forceFullCalc = True
+    workbook.calculation.calcMode = "auto"
+    workbook.save(destination)
+
+
+def write_xlsx(result, destination, images):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "验收记录"
@@ -272,26 +329,6 @@ def write_xlsx(result, destination, images, repairs=None):
     for column, width in {"A": 24, "B": 20, "C": 28, "D": 32, "E": 42, "F": 24, "G": 24, "H": 20, "I": 48, "J": 34}.items():
         detail.column_dimensions[column].width = width
 
-    repair_sheet = workbook.create_sheet("已修复内容")
-    repair_sheet.append(["未修复前", "修复后", "修复问题描述"])
-    for row_index, repair in enumerate(repairs or [], 2):
-        repair_sheet.append(["", "", safe_cell(repair["description"])])
-        for column, key in ((1, "before"), (2, "after")):
-            path = repair.get(key)
-            if path and Path(path).is_file():
-                image = SheetImage(str(path))
-                scale = min(240 / image.width, 120 / image.height, 1)
-                image.width = max(1, int(image.width * scale))
-                image.height = max(1, int(image.height * scale))
-                repair_sheet.add_image(image, f"{get_column_letter(column)}{row_index}")
-            elif path is None:
-                repair_sheet.cell(row_index, column, "缺少局部截图证据")
-        repair_sheet.row_dimensions[row_index].height = 92
-    _add_table_style(repair_sheet)
-    repair_sheet.column_dimensions["A"].width = 36
-    repair_sheet.column_dimensions["B"].width = 36
-    repair_sheet.column_dimensions["C"].width = 70
-
     coverage = workbook.create_sheet("覆盖汇总")
     coverage.append(["设备", "页面/状态", "设计版本", "设计元素", "检查项", "已核实", "通过", "差异", "未验收", "截图证据", "设备信息", "验收范围"])
     cov = result.get("coverage", {})
@@ -310,9 +347,11 @@ def write_xlsx(result, destination, images, repairs=None):
     for column in range(3, 13):
         coverage.column_dimensions[get_column_letter(column)].width = 18
 
-    retest = workbook.create_sheet("复验明细")
+    retest = workbook.create_sheet("遗留问题复验")
     retest.append(["问题ID", "对应元素", "属性", "复验结果"])
     for item in result.get("retest", []):
+        if item.get("result") == "resolved":
+            continue
         retest.append([safe_cell(item.get(key)) for key in ("id", "element", "property", "result")])
     _add_table_style(retest)
     for column in range(1, 5):
