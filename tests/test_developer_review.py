@@ -1,5 +1,6 @@
 import base64
 import copy
+import importlib.util
 import io
 import json
 import tempfile
@@ -19,6 +20,11 @@ from ui_acceptance.collect import collect_native, parse_native_tree
 from ui_acceptance.engine import compare
 from ui_acceptance.figma import collect_figma, flatten_frame, parse_figma_url
 from ui_acceptance.report import export
+
+CHECK_RUN_PATH = Path(__file__).resolve().parents[1] / ".agents/skills/ui-implementation/tools/check_run.py"
+CHECK_RUN_SPEC = importlib.util.spec_from_file_location("ui_skill_check_run", CHECK_RUN_PATH)
+CHECK_RUN = importlib.util.module_from_spec(CHECK_RUN_SPEC)
+CHECK_RUN_SPEC.loader.exec_module(CHECK_RUN)
 
 
 def snapshots():
@@ -257,9 +263,42 @@ class InstallationTests(unittest.TestCase):
             skill = project / ".agents/skills/ui-implementation"
             self.assertTrue((skill / "SKILL.md").is_file())
             self.assertTrue((skill / "COPY-CLASSIFICATION.md").is_file())
-            self.assertFalse((project / ".agents/skills/ui-acceptance").exists())
+            self.assertTrue((skill / "templates/run-checklist.json").is_file())
+            self.assertTrue((skill / "tools/check_run.py").is_file())
+            self.assertTrue((project / ".agents/skills/ui-acceptance/SKILL.md").is_file())
+            self.assertIn(b"check_run.py", installed)
             install(project)
             self.assertEqual(override.read_bytes(), installed)
+
+    def test_upgrade_replaces_managed_skill_and_preserves_previous_copy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            (project / ".git").mkdir()
+            agents = project / "AGENTS.md"
+            agents.write_text("Project rule before install\n", encoding="utf-8")
+            install(project)
+            skill = project / ".agents/skills/ui-implementation/SKILL.md"
+            skill.write_text("Local custom Skill\n", encoding="utf-8")
+            agents.write_bytes(agents.read_bytes().replace("先读".encode(), "先检查".encode(), 1))
+            agents.write_bytes(agents.read_bytes() + "Project rule after install\n".encode())
+            old_agents = agents.read_bytes()
+            with self.assertRaisesRegex(ValueError, "--upgrade"):
+                install(project)
+            self.assertEqual(skill.read_text(encoding="utf-8"), "Local custom Skill\n")
+            install(project, upgrade=True)
+            import hashlib
+            suffix = hashlib.sha256("Local custom Skill\n".encode()).hexdigest()[:10]
+            backup = skill.with_name(f"SKILL.md.previous-{suffix}")
+            self.assertEqual(backup.read_text(encoding="utf-8"), "Local custom Skill\n")
+            agents_suffix = hashlib.sha256(old_agents).hexdigest()[:10]
+            agents_backup = agents.with_name(f"AGENTS.md.previous-{agents_suffix}")
+            self.assertEqual(agents_backup.read_bytes(), old_agents)
+            self.assertEqual(skill.read_bytes(), (Path(__file__).resolve().parents[1] / ".agents/skills/ui-implementation/SKILL.md").read_bytes())
+            self.assertIn("Project rule before install", agents.read_text(encoding="utf-8"))
+            self.assertIn("Project rule after install", agents.read_text(encoding="utf-8"))
+            installed = agents.read_bytes()
+            install(project, upgrade=True)
+            self.assertEqual(agents.read_bytes(), installed)
 
     def test_install_checks_conflicts_before_changing_project(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -271,11 +310,64 @@ class InstallationTests(unittest.TestCase):
             skill.mkdir(parents=True)
             reference = skill / "COPY-CLASSIFICATION.md"
             reference.write_bytes(b"Local customization\n")
-            with self.assertRaisesRegex(ValueError, "手动合并"):
+            with self.assertRaisesRegex(ValueError, "--upgrade"):
                 install(project)
             self.assertEqual(agents.read_bytes(), b"Original rules\n")
             self.assertEqual(reference.read_bytes(), b"Local customization\n")
             self.assertFalse((skill / "SKILL.md").exists())
+
+
+class SkillGateTests(unittest.TestCase):
+    def test_stages_validate_mapping_evidence_deliverables_and_stale_hash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "src").mkdir()
+            (root / "evidence").mkdir()
+            (root / "src/page.tsx").write_text("export default 1;\n", encoding="utf-8")
+            (root / "evidence/module.png").write_bytes(b"synthetic evidence")
+            (root / "evidence/final.png").write_bytes(b"synthetic evidence")
+            (root / "已修复问题记录.xlsx").write_bytes(b"synthetic workbook")
+            (root / "issues.xlsx").write_bytes(b"synthetic workbook")
+            data = {
+                "schema_version": 1,
+                "project_root": ".",
+                "design": {
+                    "figma_url": "https://figma.example/file/design",
+                    "page": "Report",
+                    "version": "v1",
+                    "units": "CSS px",
+                    "instructions": {key: "empty" for key in ("comments", "annotations", "measurements")},
+                    "node_count": 1,
+                    "inventory": [{"id": "node-1", "parent_id": None, "name": "Card", "visible": True,
+                                   "kind": "FRAME", "bbox": {"x": 0, "y": 0, "width": 1, "height": 1},
+                                   "layout": {"mode": "FIXED"}, "design_status": "read", "layout_status": "read"}],
+                },
+                "targets": [{"id": "web-390-default", "platform": "Web", "device": "IOS", "viewport": "390x844", "states": ["default"]}],
+                "modules": [{"id": "card", "design_node_ids": ["node-1"], "status": "complete",
+                             "source_files": ["src/page.tsx"],
+                             "comparison": {"status": "compared", "runtime": "Chrome", "viewport": "390x844",
+                                            "evidence": "evidence/module.png"}}],
+                "final": {"review_complete": True, "retested_after_last_change": True,
+                          "source_files": ["src/page.tsx"], "targets": [{"target_id": "web-390-default",
+                          "status": "verified", "evidence": "evidence/final.png"}], "unresolved": [],
+                          "repaired_issues_workbook": "已修复问题记录.xlsx", "acceptance_workbook": "issues.xlsx"},
+            }
+            data["final"]["source_sha256"] = CHECK_RUN.source_digest(root, ["src/page.tsx"], [])
+            self.assertEqual(CHECK_RUN.validate(data, root, "design"), [])
+            self.assertEqual(CHECK_RUN.validate(data, root, "implementation"), [])
+            self.assertEqual(CHECK_RUN.validate(data, root, "final"), [])
+            (root / "src/page.tsx").write_text("export default 2;\n", encoding="utf-8")
+            self.assertTrue(any("source_sha256" in error for error in CHECK_RUN.validate(data, root, "final")))
+
+    def test_design_gate_rejects_incomplete_inventory_and_unread_instructions(self):
+        data = {"schema_version": 1, "project_root": ".", "design": {"figma_url": "url", "page": "page", "version": "v1",
+                "units": "px", "instructions": {"comments": "not_read", "annotations": "empty", "measurements": "empty"},
+                "node_count": 2, "inventory": [{"id": "one", "name": "One", "visible": True,
+                "kind": "FRAME", "design_status": "read", "layout_status": "read"}]}, "targets": []}
+        errors = CHECK_RUN.validate(data, Path("."), "design")
+        self.assertTrue(any("node_count" in error for error in errors))
+        self.assertTrue(any("当前为 'not_read'" in error for error in errors))
+        self.assertTrue(any("targets" in error for error in errors))
 
 
 class ReportTests(unittest.TestCase):

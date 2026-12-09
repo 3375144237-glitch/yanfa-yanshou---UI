@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "project_root": "../..",
+  "design": {
+    "figma_url": "",
+    "page": "",
+    "version": "",
+    "units": "",
+    "instructions": {
+      "comments": "not_read",
+      "annotations": "not_read",
+      "measurements": "not_read"
+    },
+    "instruction_notes": {
+      "comments": "",
+      "annotations": "",
+      "measurements": ""
+    },
+    "node_count": 0,
+    "inventory": [
+      {
+        "id": "",
+        "parent_id": null,
+        "name": "",
+        "kind": "",
+        "visible": true,
+        "bbox": null,
+        "layout": {},
+        "design_status": "not_read",
+        "layout_status": "not_read",
+        "reason": ""
+      }
+    ]
+  },
+  "targets": [
+    {
+      "id": "",
+      "platform": "",
+      "device": "",
+      "viewport": "",
+      "states": []
+    }
+  ],
+  "modules": [
+    {
+      "id": "",
+      "design_node_ids": [],
+      "status": "not_started",
+      "source_files": [],
+      "reason": "",
+      "comparison": {
+        "status": "not_started",
+        "runtime": "",
+        "viewport": "",
+        "evidence": "",
+        "reason": ""
+      }
+    }
+  ],
+  "final": {
+    "review_complete": false,
+    "retested_after_last_change": false,
+    "source_files": [],
+    "source_sha256": "",
+    "targets": [
+      {
+        "target_id": "",
+        "status": "not_started",
+        "evidence": "",
+        "reason": ""
+      }
+    ],
+    "unresolved": [],
+    "repaired_issues_workbook": "",
+    "acceptance_workbook": ""
+  }
+}

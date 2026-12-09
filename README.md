@@ -10,13 +10,15 @@
 python3 scripts/install_ui_skill.py --project "/研发仓库的绝对路径"
 ```
 
-命令把 [ui-implementation](.agents/skills/ui-implementation/SKILL.md) 装到研发仓库的 `.agents/skills/`，并在 Codex 当前读取的根规则文件（`AGENTS.md` 或非空的 `AGENTS.override.md`）加入必读入口，保留原有规则。相同内容可重复运行；遇到不同的同名 Skill 或已编辑的安装区块时会停止，提示人工合并。团队将这些项目规则纳入版本管理后，后续任务可以复用。
+命令把实现 Skill、验收 Skill、阶段清单模板和门禁脚本装到研发仓库的 `.agents/skills/`，并在 Codex 当前读取的根规则文件（`AGENTS.md` 或非空的 `AGENTS.override.md`）加入必读入口，保留区块外原有规则。更新本仓库后，在已有项目运行 `python3 scripts/install_ui_skill.py --project <研发仓库路径> --upgrade`；被替换的项目副本按内容哈希保存在同目录 `.previous-<hash>` 备份中。安装后的项目需把这些通用规则纳入版本管理。
 
 安装只让规则在目标研发仓库可用。页面实现、修复和验收的开始时机服从当前任务；若要量化某次修复效果，在相关改动开始前留存可运行页面的代码版本或构建标识。
 
+直接在 Codex 或其他 AI 编程工具中调用 Skill 时，明确引用目标研发仓库内的 `ui-implementation/SKILL.md`，并要求先读项目问题日志、复制运行清单、通过三阶段门禁。若项目副本过期，先用上述 `--upgrade` 更新后再开始；没有安装的验收 Skill 或清单工具时，不要跳过最终验收。
+
 ## 按 Figma 实现或修复
 
-使用 [ui-implementation Skill](.agents/skills/ui-implementation/SKILL.md) 按 Figma 实现或修复页面。动手前读取目标页面的 Figma Comment、Annotation 和 Measurement；递归清点页面、模块、容器与元素，并记录固定/Hug/Fill、Auto Layout、约束、间距和裁切等属性。每个节点都要进入清单或记录无法读取/排除原因，不能静默漏项。实现遵循代码优先。需要强视觉素材时先查设计链接或研发项目里已经准备好的对应切图；不得从 UI 稿或整页画板截图里自行抠图、拼图或补画。素材缺失且无法用代码准确还原时，记录缺口。只按设计及已确认的项目资料制作或修复，不补造内容或样式。
+使用 [ui-implementation Skill](.agents/skills/ui-implementation/SKILL.md) 按 Figma 实现或修复页面。流程分“读设计并建清单、分模块实现和运行对照、最终验收和双表交付”三个阶段。每个门禁有随附脚本检查节点清单、模块源码映射、真实局部运行证据、最终目标覆盖、交付表格和源码哈希。门禁能发现记录缺失或源码过期，不能替代 Figma 与运行页面的人工逐项视觉对照。动手前读取目标页面的 Figma Comment、Annotation 和 Measurement；所有可见节点进入清单，无法读取项记录影响范围。只按设计及已确认的项目资料实现，不补造内容或样式。
 
 修复前后按相同设备、视口、数据和状态采集实际运行快照。全部 Skill 修复项记录在独立的《已修复问题记录.xlsx》；无法修复、仍存在或待确认的项目登记在 UI 验收表，最终验收新发现也追加到该表。两表以稳定问题 ID 关联，验收表不重复列已解决问题。验收规则见 [ui-acceptance Skill](.agents/skills/ui-acceptance/SKILL.md)。
 
