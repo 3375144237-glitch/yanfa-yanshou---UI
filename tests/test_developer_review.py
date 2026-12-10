@@ -18,7 +18,7 @@ from ui_acceptance.common import ReviewError, validate_snapshot
 from ui_acceptance.collect import collect_native, parse_native_tree
 from ui_acceptance.engine import compare
 from ui_acceptance.figma import collect_figma, flatten_frame, parse_figma_url
-from ui_acceptance.report import device_category, export
+from ui_acceptance.report import device_category, export, write_repair_xlsx
 
 def snapshots():
     design = {"schema_version":1,"coordinate_unit":"logical_px","version":"v1",
@@ -501,9 +501,11 @@ class ReportTests(unittest.TestCase):
             repair_sheet = repair_workbook["已修复问题记录"]
             self.assertEqual([repair_sheet.cell(1, col).value for col in range(1, 7)],
                              ["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
-            self.assertEqual(repair_sheet.max_row, 1)
+            self.assertEqual(repair_sheet.max_row, 2)
+            self.assertEqual(repair_sheet["A2"].value, "修复结论")
+            self.assertIn("0 项", repair_sheet["C2"].value)
             self.assertEqual(repair_workbook["修复统计"]["B2"].value,
-                             "=COUNTA('已修复问题记录'!A2:A1048576)")
+                             '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
             self.assertEqual(repair_workbook["修复统计"]["B3"].value,
                              '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
             self.assertEqual(workbook.sheetnames, ["验收记录"])
@@ -553,8 +555,12 @@ class ReportTests(unittest.TestCase):
             sheet = workbook["已修复问题记录"]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
                              ["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
-            self.assertEqual(sheet.max_row, 1)
+            self.assertEqual(sheet.max_row, 2)
+            self.assertEqual(sheet["A2"].value, "修复结论")
+            self.assertIn("0 项", sheet["C2"].value)
             self.assertEqual(len(sheet._images), 0)
+            self.assertEqual(workbook["修复统计"]["B2"].value,
+                             '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
             self.assertEqual(workbook["修复统计"]["B3"].value,
                              '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
             self.assertEqual(workbook["修复统计"]["B4"].value, 0)
@@ -583,16 +589,41 @@ class ReportTests(unittest.TestCase):
                    previous_session=before_session, actual_snapshot=actual)
             workbook = load_workbook(output / "已修复问题记录.xlsx")
             sheet = workbook["已修复问题记录"]
-            self.assertEqual(sheet.max_row, 1)
+            self.assertEqual(sheet.max_row, 2)
+            self.assertEqual(sheet["A2"].value, "修复结论")
+            self.assertIn("0 项", sheet["C2"].value)
             self.assertNotIn("修复前完整页面", workbook.sheetnames)
             self.assertEqual(workbook["修复统计"]["B2"].value,
-                             "=COUNTA('已修复问题记录'!A2:A1048576)")
+                             '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
             self.assertEqual(workbook["修复统计"]["B3"].value,
                              '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
             acceptance = load_workbook(output / "issues.xlsx")["验收记录"]
             self.assertEqual(acceptance["E2"].value, "待确认")
             self.assertIn("缺少修复前局部截图证据", acceptance["F2"].value)
             self.assertIn("缺少修复前完整页面截图", acceptance["F2"].value)
+
+    def test_repair_main_sheet_shows_completed_count_and_embedded_evidence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            before = root / "before.png"
+            after = root / "after.png"
+            Image.new("RGB", (120, 80), "white").save(before)
+            Image.new("RGB", (120, 80), "blue").save(after)
+            output = root / "repaired.xlsx"
+            write_repair_xlsx(
+                {"page_name": "首页", "case": "默认", "state": "首屏"},
+                output,
+                [{"id": "R-001", "position": "首页-标题", "status": "已修复",
+                  "visual_review_result": "matched", "description": "标题字重已按设计复验。",
+                  "before": str(before), "after": str(after)}],
+            )
+            workbook = load_workbook(output)
+            sheet = workbook["已修复问题记录"]
+            self.assertEqual(sheet["A2"].value, "首页-标题")
+            self.assertEqual(sheet["E2"].value, "已修复")
+            self.assertEqual(sheet["A3"].value, "修复结论")
+            self.assertIn("1 项", sheet["C3"].value)
+            self.assertEqual(len(sheet._images), 2)
 
 
 if __name__=="__main__":

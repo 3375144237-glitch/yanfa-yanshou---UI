@@ -448,6 +448,7 @@ def write_repair_xlsx(result, destination, repairs, before_page_image=None):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "已修复问题记录"
+    sheet.sheet_view.showGridLines = False
     sheet.append(["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
     seen = set()
     unique_repairs = []
@@ -475,6 +476,19 @@ def write_repair_xlsx(result, destination, repairs, before_page_image=None):
                 sheet.cell(row_index, column, "局部截图文件无法读取")
         sheet.row_dimensions[row_index].height = max(sheet.row_dimensions[row_index].height or 15, 92)
     _add_table_style(sheet, header_color="4E4B86")
+    conclusion_row = sheet.max_row + 1
+    sheet.cell(conclusion_row, 1, "修复结论")
+    if unique_repairs:
+        conclusion = f"本轮已完成并通过视觉复验的修复共 {len(unique_repairs)} 项。"
+    else:
+        conclusion = "本轮已完成并通过视觉复验的修复共 0 项。未确认项请查看 UI 验收记录。"
+    sheet.cell(conclusion_row, 3, safe_cell(conclusion))
+    for cell in sheet[conclusion_row]:
+        cell.fill = PatternFill("solid", fgColor="F0F2FA")
+        cell.font = Font(name="Arial Unicode MS", size=10, bold=cell.column == 1, color="263746")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        cell.border = Border(bottom=Side(style="thin", color="D5DCE2"))
+    sheet.row_dimensions[conclusion_row].height = 34
     for column, width in {"A": 28, "B": 30, "C": 30, "D": 58, "E": 15, "F": 32}.items():
         sheet.column_dimensions[column].width = width
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
@@ -482,7 +496,7 @@ def write_repair_xlsx(result, destination, repairs, before_page_image=None):
     sheet.page_setup.fitToWidth = 1
     sheet.page_setup.fitToHeight = 0
     sheet.print_title_rows = "1:1"
-    sheet.print_area = f"A1:F{max(sheet.max_row, 1)}"
+    sheet.print_area = f"A1:F{conclusion_row}"
 
     if unique_repairs:
         full_page = workbook.create_sheet("修复前完整页面", 1)
@@ -512,7 +526,7 @@ def write_repair_xlsx(result, destination, repairs, before_page_image=None):
 
     summary = workbook.create_sheet("修复统计")
     summary.append(["统计项", "数量/说明"])
-    summary.append(["已登记修复项数", "=COUNTA('已修复问题记录'!A2:A1048576)"])
+    summary.append(["已登记修复项数", '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")'])
     summary.append(["已修复项数", '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")'])
     summary.append(["完成视觉核验并已修复数", len(unique_repairs)])
     summary.append(["页面/状态", safe_cell(f"{result.get('case')} / {result.get('state')}")])
