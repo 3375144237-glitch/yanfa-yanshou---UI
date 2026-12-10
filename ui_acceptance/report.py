@@ -79,6 +79,8 @@ def _description(result, finding, evidence_path=None, *, not_rechecked=False):
     location = _issue_location(result, finding)
     if not_rechecked:
         body = f"上一轮登记的{location}{prop_name}差异本轮未能复验，需按原设计和运行条件重新确认。"
+    elif finding.get("_visual_pending"):
+        body = f"{location}{prop_name}的属性复验已通过，但设计稿与本轮实际运行页面尚未完成人工视觉核对，暂不能确认为已修复。"
     elif finding.get("status") != "confirmed":
         body = f"{location}{prop_name}差异待确认。对应元素或设计依据尚未确认。"
         if finding.get("expected") is not None or finding.get("actual") is not None:
@@ -128,6 +130,8 @@ def device_category(result):
 
 
 def _status(finding):
+    if finding.get("_visual_pending"):
+        return "待确认"
     status = finding.get("workflow_status")
     if status in STATUSES:
         return status
@@ -177,7 +181,7 @@ def _repair_description(issue_id, finding, check, retest_result):
     after = _human_repair_value(prop, check.get("actual"))
     if retest_result == "resolved":
         return (f"{subject}：{prop_name}与设计稿不一致。设计要求：{expected}；修复前：{before}；"
-                f"修复后：{after}。已在相同页面状态和运行条件下复验通过。问题编号：{issue_id}。")
+                f"修复后：{after}。对应属性自动复验通过，仍待最终视觉对照。问题编号：{issue_id}。")
     return (f"{subject}：{prop_name}需要复验。设计要求：{expected}；修复前：{before}；"
             f"当前采集：{after}。本轮未能确认修复结果。问题编号：{issue_id}。")
 
@@ -203,7 +207,7 @@ def _add_picture(sheet, path, cell_ref, max_width, max_height=None):
     return image.width, image.height
 
 
-def evidence(design_image, actual_image, finding, destination):
+def evidence(design_image, actual_image, finding, destination, *, highlight=True):
     """Save only the affected design/runtime region as a paired evidence crop."""
     if not design_image or not actual_image:
         return None
@@ -224,7 +228,7 @@ def evidence(design_image, actual_image, finding, destination):
             crop = Image.new("RGB", (width, height), "#eef2f6")
             clipped = source.convert("RGB").crop((max(0, left), max(0, top), min(source.width, left + width), min(source.height, top + height)))
             crop.paste(clipped, (max(0, -left), max(0, -top)))
-        if index == 1:
+        if index == 1 and highlight:
             x, y = box["x"] - left, box["y"] - top
             ImageDraw.Draw(crop).rectangle((max(0, x), max(0, y), min(width-2, x+box["width"]),
                                            min(height-2, y+box["height"])), outline="#d92d20", width=2)
@@ -252,7 +256,7 @@ def _crop_actual(source_path, bbox, viewport, destination):
     return destination
 
 
-def _repair_rows(result, previous_session, actual_image, actual_snapshot, evidence_dir):
+def _repair_rows(result, previous_session, design_image, actual_image, actual_snapshot, evidence_dir):
     if not previous_session:
         return []
     previous_session = Path(previous_session)
@@ -268,32 +272,48 @@ def _repair_rows(result, previous_session, actual_image, actual_snapshot, eviden
         old = history.get(issue_id, {}).get("finding", {})
         check = checks.get(issue_id, {})
         runtime = current_actual.get(old.get("actual_id"))
-        before_path = after_path = None
+        before_path = after_path = runtime_after_path = None
         old_viewport = history.get(issue_id, {}).get("context", {}).get("viewport")
         if old_actual_image.is_file() and old.get("actual_bbox"):
             before_path = _crop_actual(old_actual_image, old["actual_bbox"], old_viewport,
                                        evidence_dir / f"{issue_id}-before.png")
         if actual_image and runtime and runtime.get("bbox"):
-            after_path = _crop_actual(actual_image, runtime["bbox"], actual_snapshot.get("viewport"),
-                                      evidence_dir / f"{issue_id}-after.png")
+            runtime_after_path = _crop_actual(actual_image, runtime["bbox"], actual_snapshot.get("viewport"),
+                                              evidence_dir / f"{issue_id}-after-runtime.png")
+        if design_image and actual_image and runtime and runtime.get("bbox") and old.get("design_bbox"):
+            comparison = dict(old, actual_bbox=runtime["bbox"])
+            after_path = evidence(design_image, actual_image, comparison,
+                                  evidence_dir / f"{issue_id}-after-comparison.png", highlight=False)
+        element_checks = [item for item in result.get("checks", [])
+                          if item.get("design_id") == old.get("design_id")]
+        element_checks_pass = bool(element_checks) and all(
+            item.get("result") == "pass" and item.get("mapping_confirmed") and item.get("basis_complete")
+            for item in element_checks
+        )
         note_parts = []
         if before_path is None:
             note_parts.append("缺少修复前局部截图证据")
         if after_path is None:
-            note_parts.append("缺少修复后局部截图证据")
-        if before_path is None or after_path is None:
+            note_parts.append("缺少设计稿与修复后实际运行的并排对照图")
+        if runtime_after_path is None:
+            note_parts.append("缺少修复后实际运行页面局部截图")
+        if not element_checks_pass:
+            note_parts.append("该元素仍有未通过、未映射或未读取的检查项")
+        if before_path is None or after_path is None or runtime_after_path is None:
             note_parts.append("前后局部图片未完整生成")
         old_full_page_image = previous_session / "actual-full-page.png"
         if not old_full_page_image.is_file():
             note_parts.append("缺少修复前完整页面截图")
-        verified = retest.get("result") == "resolved" and not note_parts
-        description = _repair_description(issue_id, old, check, "resolved" if verified else "pending")
+        machine_resolved = retest.get("result") == "resolved"
+        description = _repair_description(issue_id, old, check, "resolved" if machine_resolved else "pending")
         module, _ = _human_repair_subject(old)
         position = f"{_page_name(result)}-{module}"
         if old.get("source_hint"):
             note_parts.append(f"研发代码定位：{old['source_hint']}")
+        note_parts.append("属性复验通过；须人工逐项对照设计稿和本轮实际运行图")
         rows.append({"id": issue_id, "position": position, "before": before_path, "after": after_path,
-                     "description": description, "status": "已修复" if verified else "待验证",
+                     "actual_after": runtime_after_path, "description": description,
+                     "status": "待确认", "machine_resolved": machine_resolved,
                      "note": "；".join(note_parts)})
     return rows
 
@@ -308,14 +328,43 @@ def export(result, session, design_image=None, actual_image=None, *, xlsx=False,
         if evidence(design_image, actual_image, finding, path):
             images[finding["id"]] = path
             finding["evidence"] = str(path.relative_to(session))
+    repairs = _repair_rows(result, previous_session, design_image, actual_image, actual_snapshot or {}, evidence_dir) if xlsx else []
+    visual_pending = []
+    history = {entry.get("finding", {}).get("id"): entry.get("finding", {})
+               for entry in result.get("issue_history", [])}
+    existing_ids = {finding.get("id") for finding in result["findings"]}
+    for repair in repairs:
+        if repair.get("status") != "待确认" or repair.get("id") in existing_ids:
+            continue
+        pending = dict(history.get(repair["id"], {}))
+        if not pending:
+            continue
+        pending["status"] = "candidate"
+        pending["workflow_status"] = "待确认"
+        pending["_visual_pending"] = True
+        pending["note"] = repair.get("note", "")
+        pending["evidence"] = str(Path(repair["after"]).relative_to(session)) if repair.get("after") else None
+        result["findings"].append(pending)
+        existing_ids.add(repair["id"])
+        visual_pending.append(repair["id"])
+        if repair.get("after"):
+            images[repair["id"]] = repair["after"]
+    result["visual_review_pending"] = visual_pending
+    if visual_pending:
+        result["coverage"]["complete"] = False
+        result["coverage"]["visual_repair_review_complete"] = False
+        result["warnings"].append("自动属性复验通过的修复项尚未完成设计稿视觉核对；已转入 UI 验收表待确认")
+    else:
+        result["coverage"]["visual_repair_review_complete"] = True
     (session / "review.json").write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (session / "suggested-mappings.json").write_text(json.dumps(result["suggested_mappings"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if xlsx:
-        repairs = _repair_rows(result, previous_session, actual_image, actual_snapshot or {}, evidence_dir)
         write_xlsx(result, session / "issues.xlsx", images, previous_session=previous_session)
         before_page = Path(previous_session) / "actual-full-page.png" if previous_session else None
-        write_repair_xlsx(result, session / "已修复问题记录.xlsx", repairs,
-                          before_page_image=before_page if before_page and before_page.is_file() else None)
+        completed_repairs = [repair for repair in repairs
+                             if repair.get("status") == "已修复" and repair.get("visual_review_result") == "matched"]
+        write_repair_xlsx(result, session / "已修复问题记录.xlsx", completed_repairs,
+                          before_page_image=before_page if completed_repairs and before_page and before_page.is_file() else None)
 
 
 def _add_table_style(sheet, header_color="263746"):
@@ -384,6 +433,8 @@ def _conclusion_text(result, findings):
         reasons.append("页面截图证据不完整")
     if coverage.get("device_complete") is False:
         reasons.append("目标设备信息缺失")
+    if coverage.get("visual_repair_review_complete") is False:
+        reasons.append("修复项尚未完成人工视觉核对")
     if not complete and not reasons:
         reasons.append("验收覆盖尚未完成")
     if reasons and not findings:
@@ -401,13 +452,16 @@ def write_repair_xlsx(result, destination, repairs, before_page_image=None):
     seen = set()
     unique_repairs = []
     for repair in repairs:
+        if repair.get("status") != "已修复" or repair.get("visual_review_result") != "matched":
+            continue
         issue_id = repair.get("id")
         if not issue_id or issue_id in seen:
             continue
         seen.add(issue_id)
         unique_repairs.append(repair)
     for row_index, repair in enumerate(unique_repairs, 2):
-        sheet.append([safe_cell(repair.get("position")), "修复前局部图", "修复后局部图", safe_cell(repair.get("description")),
+        sheet.append([safe_cell(repair.get("position")), "修复前实际局部图",
+                      "修复后对照图：左为设计稿，右为实际运行", safe_cell(repair.get("description")),
                       safe_cell(repair.get("status") or "待验证"), safe_cell(repair.get("note", ""))])
         for column, key in ((2, "before"), (3, "after")):
             path = repair.get(key)
@@ -430,38 +484,39 @@ def write_repair_xlsx(result, destination, repairs, before_page_image=None):
     sheet.print_title_rows = "1:1"
     sheet.print_area = f"A1:F{max(sheet.max_row, 1)}"
 
-    full_page = workbook.create_sheet("修复前完整页面", 1)
-    full_page.sheet_view.showGridLines = False
-    full_page.sheet_view.zoomScale = 75
-    full_page["A1"] = "修复前完整页面"
-    full_page["A1"].font = Font(name="Arial Unicode MS", bold=True, size=16, color="263746")
-    full_page["A2"] = "页面"
-    full_page["B2"] = safe_cell(_page_name(result))
-    full_page["A3"] = "状态"
-    full_page["B3"] = safe_cell(result.get("state") or "未注明")
-    full_page.column_dimensions["A"].width = 16
-    full_page.column_dimensions["B"].width = 32
-    full_page.sheet_properties.pageSetUpPr.fitToPage = True
-    full_page.page_setup.fitToWidth = 1
-    full_page.page_setup.fitToHeight = 1
-    if before_page_image and Path(before_page_image).is_file():
-        dimensions = _add_picture(full_page, before_page_image, "A5", 900)
-        if dimensions:
-            full_page["A4"] = "修复前页面截图"
-            full_page["A4"].font = Font(name="Arial Unicode MS", bold=True, size=10)
-    else:
-        full_page["A4"] = "缺少修复前完整页面截图证据"
-        full_page["A4"].font = Font(name="Arial Unicode MS", color="C00000", bold=True, size=10)
-    for cell_ref in ("A2", "B2", "A3", "B3"):
-        full_page[cell_ref].font = Font(name="Arial Unicode MS", size=10, bold=cell_ref.startswith("A"))
+    if unique_repairs:
+        full_page = workbook.create_sheet("修复前完整页面", 1)
+        full_page.sheet_view.showGridLines = False
+        full_page.sheet_view.zoomScale = 75
+        full_page["A1"] = "修复前完整页面"
+        full_page["A1"].font = Font(name="Arial Unicode MS", bold=True, size=16, color="263746")
+        full_page["A2"] = "页面"
+        full_page["B2"] = safe_cell(_page_name(result))
+        full_page["A3"] = "状态"
+        full_page["B3"] = safe_cell(result.get("state") or "未注明")
+        full_page.column_dimensions["A"].width = 16
+        full_page.column_dimensions["B"].width = 32
+        full_page.sheet_properties.pageSetUpPr.fitToPage = True
+        full_page.page_setup.fitToWidth = 1
+        full_page.page_setup.fitToHeight = 1
+        if before_page_image and Path(before_page_image).is_file():
+            dimensions = _add_picture(full_page, before_page_image, "A5", 900)
+            if dimensions:
+                full_page["A4"] = "修复前页面截图"
+                full_page["A4"].font = Font(name="Arial Unicode MS", bold=True, size=10)
+        else:
+            full_page["A4"] = "缺少修复前完整页面截图证据"
+            full_page["A4"].font = Font(name="Arial Unicode MS", color="C00000", bold=True, size=10)
+        for cell_ref in ("A2", "B2", "A3", "B3"):
+            full_page[cell_ref].font = Font(name="Arial Unicode MS", size=10, bold=cell_ref.startswith("A"))
 
     summary = workbook.create_sheet("修复统计")
     summary.append(["统计项", "数量/说明"])
     summary.append(["已登记修复项数", "=COUNTA('已修复问题记录'!A2:A1048576)"])
     summary.append(["已修复项数", '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")'])
-    summary.append(["自动复验确认数", len(unique_repairs)])
+    summary.append(["完成视觉核验并已修复数", len(unique_repairs)])
     summary.append(["页面/状态", safe_cell(f"{result.get('case')} / {result.get('state')}")])
-    summary.append(["统计说明", "主表每个稳定问题 ID 只保留一行；实现 Skill 应补录未被自动复验覆盖的修复项。缺少证据或复测时不得填为已修复。"])
+    summary.append(["统计说明", "自动属性复验通过不代表已修复。只有核对设计稿与修复后实际运行图并确认吻合后才能标记已修复。"])
     _add_table_style(summary)
     summary.column_dimensions["A"].width = 28
     summary.column_dimensions["B"].width = 96

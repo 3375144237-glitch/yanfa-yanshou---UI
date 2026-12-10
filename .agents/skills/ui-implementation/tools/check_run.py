@@ -4,6 +4,8 @@
 import argparse
 import hashlib
 import json
+import posixpath
+import re
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 from urllib.parse import unquote
@@ -68,6 +70,130 @@ def _xlsx_text(path, label, errors):
         return ""
 
 
+def _xlsx_repair_table(path, label, errors):
+    """Read repaired issue rows and picture anchors without third-party modules."""
+    import xml.etree.ElementTree as ET
+
+    if path is None:
+        return {}, set(), {}
+    main_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    doc_rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    package_rel_ns = "http://schemas.openxmlformats.org/package/2006/relationships"
+    drawing_ns = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+    ns = {"s": main_ns, "r": doc_rel_ns, "p": package_rel_ns, "xdr": drawing_ns}
+    try:
+        with ZipFile(path) as archive:
+            names = set(archive.namelist())
+            workbook_root = ET.fromstring(archive.read("xl/workbook.xml"))
+            workbook_rels = ET.fromstring(archive.read("xl/_rels/workbook.xml.rels"))
+            rel_targets = {item.get("Id"): item.get("Target")
+                           for item in workbook_rels.findall("p:Relationship", ns)}
+            target = None
+            for sheet in workbook_root.findall("s:sheets/s:sheet", ns):
+                if sheet.get("name") == "已修复问题记录":
+                    target = rel_targets.get(sheet.get(f"{{{doc_rel_ns}}}id"))
+                    break
+            if not target:
+                errors.append(f"{label}: 缺少《已修复问题记录》工作表")
+                return {}, set(), {}
+            sheet_part = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl", target))
+            if sheet_part not in names:
+                errors.append(f"{label}: 找不到已修复问题主表 XML")
+                return {}, set(), {}
+            strings = []
+            if "xl/sharedStrings.xml" in names:
+                shared_root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+                strings = ["".join(item.itertext()) for item in shared_root.findall("s:si", ns)]
+            sheet_root = ET.fromstring(archive.read(sheet_part))
+            rows = {}
+            for row_node in sheet_root.findall(".//s:sheetData/s:row", ns):
+                row_index = int(row_node.get("r", "0"))
+                cells = {}
+                for cell in row_node.findall("s:c", ns):
+                    match = re.match(r"([A-Z]+)", cell.get("r", ""))
+                    if not match:
+                        continue
+                    column = 0
+                    for char in match.group(1):
+                        column = column * 26 + ord(char) - ord("A") + 1
+                    value = cell.find("s:v", ns)
+                    inline = cell.find("s:is", ns)
+                    if cell.get("t") == "s" and value is not None:
+                        try:
+                            cell_value = strings[int(value.text)]
+                        except (ValueError, IndexError):
+                            cell_value = ""
+                    elif inline is not None:
+                        cell_value = "".join(inline.itertext())
+                    else:
+                        cell_value = value.text or "" if value is not None else ""
+                    cells[column] = cell_value
+                rows[row_index] = cells
+
+            image_anchors = set()
+            image_payloads = {}
+            drawing = sheet_root.find("s:drawing", ns)
+            if drawing is not None:
+                sheet_rels_part = posixpath.join(posixpath.dirname(sheet_part), "_rels",
+                                                 posixpath.basename(sheet_part) + ".rels")
+                if sheet_rels_part in names:
+                    sheet_rels = ET.fromstring(archive.read(sheet_rels_part))
+                    drawing_target = next((item.get("Target") for item in sheet_rels.findall("p:Relationship", ns)
+                                           if item.get("Id") == drawing.get(f"{{{doc_rel_ns}}}id")), None)
+                    if drawing_target:
+                        drawing_part = (drawing_target.lstrip("/") if drawing_target.startswith("/") else
+                                        posixpath.normpath(posixpath.join(posixpath.dirname(sheet_part), drawing_target)))
+                        if drawing_part in names:
+                            drawing_root = ET.fromstring(archive.read(drawing_part))
+                            drawing_rels_part = posixpath.join(posixpath.dirname(drawing_part), "_rels",
+                                                               posixpath.basename(drawing_part) + ".rels")
+                            drawing_rel_targets = {}
+                            if drawing_rels_part in names:
+                                drawing_rels = ET.fromstring(archive.read(drawing_rels_part))
+                                drawing_rel_targets = {item.get("Id"): item.get("Target")
+                                                       for item in drawing_rels.findall("p:Relationship", ns)}
+                            for anchor in list(drawing_root.findall("xdr:oneCellAnchor", ns)) + list(drawing_root.findall("xdr:twoCellAnchor", ns)):
+                                origin = anchor.find("xdr:from", ns)
+                                picture = anchor.find("xdr:pic", ns)
+                                if origin is None or picture is None:
+                                    continue
+                                row_node = origin.find("xdr:row", ns)
+                                col_node = origin.find("xdr:col", ns)
+                                if row_node is not None and col_node is not None:
+                                    anchor_key = (int(row_node.text) + 1, int(col_node.text) + 1)
+                                    image_anchors.add(anchor_key)
+                                    blip = picture.find("xdr:blipFill/a:blip", {
+                                        "xdr": drawing_ns,
+                                        "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+                                        "r": doc_rel_ns,
+                                    })
+                                    if blip is not None:
+                                        rel_id = blip.get(f"{{{doc_rel_ns}}}embed")
+                                        media_target = drawing_rel_targets.get(rel_id)
+                                        if media_target:
+                                            media_part = (media_target.lstrip("/") if media_target.startswith("/") else
+                                                          posixpath.normpath(posixpath.join(posixpath.dirname(drawing_part), media_target)))
+                                            if media_part in names:
+                                                image_payloads[anchor_key] = archive.read(media_part)
+            return rows, image_anchors, image_payloads
+    except (OSError, BadZipFile, KeyError, ValueError, ET.ParseError) as exc:
+        errors.append(f"{label}: 无法读取修复记录表和图片：{exc}")
+        return {}, set(), {}
+
+
+def _valid_image(path):
+    """Reject text placeholders and empty files where screenshot evidence is required."""
+    if path is None:
+        return False
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24 and data[12:16] == b"IHDR":
+        width = int.from_bytes(data[16:20], "big")
+        height = int.from_bytes(data[20:24], "big")
+        return width > 0 and height > 0
+    return len(data) >= 4 and data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
 def _decode_xlsx_strings(archive, names):
     import xml.etree.ElementTree as ET
 
@@ -603,6 +729,9 @@ def validate(data, output_root, stage):
     repair_ids = set()
     repaired_book = _relative_file(output_root, final.get("repaired_issues_workbook"), "final.repaired_issues_workbook", errors)
     repaired_text = _xlsx_text(repaired_book, "final.repaired_issues_workbook", errors)
+    repaired_rows, repaired_image_anchors, repaired_images = _xlsx_repair_table(
+        repaired_book, "final.repaired_issues_workbook", errors
+    )
     for index, repair in enumerate(repairs):
         label = f"final.skill_repairs[{index}]"
         if not isinstance(repair, dict) or not repair.get("id") or repair.get("status") not in {"repaired", "pending"}:
@@ -611,17 +740,129 @@ def validate(data, output_root, stage):
         if repair["id"] in repair_ids:
             errors.append(f"{label}: 修复问题 ID 重复")
         repair_ids.add(repair["id"])
-        if repair["id"] not in repaired_text:
-            errors.append(f"{label}: 问题 ID 未出现在《已修复问题记录》工作簿中")
+        row_matches = [(row_number, cells) for row_number, cells in repaired_rows.items()
+                       if str(repair["id"]) in " ".join(str(value) for value in cells.values())]
+        workbook_row = None
+        if repair.get("status") == "repaired":
+            if repair["id"] not in repaired_text:
+                errors.append(f"{label}: 已修复问题 ID 未出现在《已修复问题记录》工作簿中")
+            if len(row_matches) != 1:
+                errors.append(f"{label}: 已修复问题 ID 在主表中必须且只能有一行")
+            else:
+                workbook_row = row_matches[0][0]
+                if row_matches[0][1].get(5, "") != "已修复":
+                    errors.append(f"{label}: 清单状态与工作簿修复状态不一致，要求“已修复”")
+        else:
+            if row_matches:
+                errors.append(f"{label}: 待验证问题不能出现在《已修复问题记录》工作簿中")
+            if repair["id"] not in unresolved_ids:
+                errors.append(f"{label}: 待验证问题必须加入 final.unresolved 和 UI 验收表")
         if not isinstance(repair.get("node_ids"), list) or not repair["node_ids"] or not set(repair["node_ids"]).issubset(scope):
             errors.append(f"{label}.node_ids: 必须关联本轮设计节点")
         if not repair.get("description"):
             errors.append(f"{label}.description: 记录实际差异")
         if repair.get("status") == "repaired":
-            for field in ("before_evidence", "after_evidence"):
-                _relative_file(output_root, repair.get(field), f"{label}.{field}", errors)
+            visual = repair.get("visual_review")
+            if not isinstance(visual, dict) or visual.get("result") != "matched":
+                errors.append(f"{label}.visual_review: 标记已修复必须确认设计稿与修复后实际页面逐项吻合")
+                visual = {}
+            target_id, state_id = visual.get("target_id"), visual.get("state_id")
+            if repair["id"] in unresolved_ids:
+                errors.append(f"{label}: 同一问题不能同时标记已修复和未解决")
+            property_retest = repair.get("property_retest")
+            if not isinstance(property_retest, dict) or property_retest.get("result") != "resolved":
+                errors.append(f"{label}.property_retest: 必须提供同条件机器复验 resolved 证据")
+                property_retest = {}
+            if property_retest.get("issue_id") != repair.get("id"):
+                errors.append(f"{label}.property_retest.issue_id: 必须与修复问题 ID 一致")
+            retest_path = _relative_file(output_root, property_retest.get("report"),
+                                         f"{label}.property_retest.report", errors)
+            if retest_path:
+                try:
+                    retest_report = json.loads(retest_path.read_text(encoding="utf-8"))
+                    retest_items = [item for item in retest_report.get("retest", [])
+                                    if item.get("id") == repair.get("id")]
+                    history_items = [item for item in retest_report.get("issue_history", [])
+                                     if item.get("finding", {}).get("id") == repair.get("id")]
+                    if not any(item.get("result") == "resolved" for item in retest_items + history_items):
+                        errors.append(f"{label}.property_retest.report: 机器报告没有该问题同条件 resolved 复验记录")
+                except (OSError, json.JSONDecodeError, AttributeError, TypeError) as exc:
+                    errors.append(f"{label}.property_retest.report: 无法读取复验 JSON：{exc}")
+            final_review = next((review for review in final_reviews if isinstance(review, dict)
+                                 and review.get("target_id") == target_id
+                                 and review.get("state_id") == state_id), None)
+            node_ids = set(repair.get("node_ids", []))
+            if not target_id or not state_id or not final_review:
+                errors.append(f"{label}.visual_review: 必须关联本轮最终验收的目标和状态")
+            if (property_retest.get("target_id") != target_id
+                    or property_retest.get("state_id") != state_id):
+                errors.append(f"{label}.property_retest: 复验目标和状态必须与最终视觉复核一致")
+            elif (final_review.get("status") != "compared"
+                  or not node_ids.issubset(set(final_review.get("reviewed_node_ids", [])))
+                  or node_ids.intersection(final_review.get("unverified_node_ids", []))):
+                errors.append(f"{label}.visual_review: 修复节点必须在对应最终状态中逐项核验且无未验收项")
+            if not node_ids.issubset(set(visual.get("reviewed_node_ids", []))):
+                errors.append(f"{label}.visual_review.reviewed_node_ids: 必须覆盖该修复关联的全部设计节点")
+            node_reviews = visual.get("node_reviews")
+            if not isinstance(node_reviews, list):
+                errors.append(f"{label}.visual_review.node_reviews: 必须逐节点记录设计稿和实际运行的核验结果")
+                node_reviews = []
+            node_review_ids = [item.get("node_id") for item in node_reviews if isinstance(item, dict)]
+            if set(node_review_ids) != node_ids or len(node_review_ids) != len(set(node_review_ids)):
+                errors.append(f"{label}.visual_review.node_reviews: 必须与修复关联节点一对一对应")
+            final_node_paths = {item.get("node_id"): item.get("path")
+                                for item in (final_review or {}).get("evidence_by_node", [])
+                                if isinstance(item, dict)}
+            for node_review in node_reviews:
+                if not isinstance(node_review, dict) or node_review.get("result") != "matched":
+                    errors.append(f"{label}.visual_review.node_reviews: 每个设计节点都必须明确标记 matched")
+                    continue
+                design_path = _relative_file(output_root, node_review.get("design_evidence"),
+                                             f"{label}.visual_review.node_reviews.design_evidence", errors)
+                actual_node_path = _relative_file(output_root, node_review.get("actual_evidence"),
+                                                  f"{label}.visual_review.node_reviews.actual_evidence", errors)
+                if design_path and not _valid_image(design_path):
+                    errors.append(f"{label}.visual_review.node_reviews.design_evidence: 必须是可读取的设计稿截图")
+                if actual_node_path and not _valid_image(actual_node_path):
+                    errors.append(f"{label}.visual_review.node_reviews.actual_evidence: 必须是可读取的实际运行截图")
+                if final_node_paths.get(node_review.get("node_id")) != node_review.get("actual_evidence"):
+                    errors.append(f"{label}.visual_review.node_reviews.actual_evidence: 必须和最终验收该节点的运行证据一致")
+            before_path = _relative_file(output_root, repair.get("before_evidence"), f"{label}.before_evidence", errors)
+            after_path = _relative_file(output_root, repair.get("after_evidence"), f"{label}.after_evidence", errors)
+            design_path = _relative_file(output_root, visual.get("design_evidence"), f"{label}.visual_review.design_evidence", errors)
+            actual_path = _relative_file(output_root, visual.get("actual_evidence"), f"{label}.visual_review.actual_evidence", errors)
+            comparison_path = _relative_file(output_root, visual.get("comparison_evidence"),
+                                             f"{label}.visual_review.comparison_evidence", errors)
+            for evidence_label, evidence_path in (("before_evidence", before_path), ("after_evidence", after_path),
+                                                  ("visual_review.design_evidence", design_path),
+                                                  ("visual_review.actual_evidence", actual_path),
+                                                  ("visual_review.comparison_evidence", comparison_path)):
+                if evidence_path and not _valid_image(evidence_path):
+                    errors.append(f"{label}.{evidence_label}: 必须是可读取的截图图片文件")
+            if repair.get("after_evidence") != visual.get("comparison_evidence"):
+                errors.append(f"{label}.after_evidence: 必须对应已视觉核验的设计稿和实际运行并排图")
+            if final_review:
+                runtime_paths = {item.get("path") for item in final_review.get("evidence_by_node", [])
+                                 if isinstance(item, dict) and item.get("node_id") in node_ids}
+                if visual.get("actual_evidence") not in runtime_paths:
+                    errors.append(f"{label}.visual_review.actual_evidence: 必须引用对应最终运行状态的节点实采图")
+            if workbook_row is not None and (workbook_row, 3) not in repaired_image_anchors:
+                errors.append(f"{label}: “修复后”单元格必须嵌入设计稿与实际运行结果的对照图")
+            elif workbook_row is not None and comparison_path:
+                if repaired_images.get((workbook_row, 3)) != comparison_path.read_bytes():
+                    errors.append(f"{label}: “修复后”单元格图片必须与 visual_review.comparison_evidence 完全一致")
         elif not repair.get("reason"):
             errors.append(f"{label}.reason: pending 项说明证据或复验缺口")
+    for row_number, cells in repaired_rows.items():
+        if row_number == 1 or not any(cells.values()):
+            continue
+        matched = any(isinstance(repair, dict) and repair.get("status") == "repaired"
+                      and str(repair.get("id")) in " ".join(str(value) for value in cells.values())
+                      for repair in repairs)
+        if cells.get(5) != "已修复":
+            errors.append(f"《已修复问题记录》表格第 {row_number} 行不是已完成修复的内容；待验证问题须放入 UI 验收表")
+        elif not matched:
+            errors.append(f"《已修复问题记录》表格第 {row_number} 行标记了“已修复”，但 final.skill_repairs 没有对应的视觉核验记录")
     return errors
 
 

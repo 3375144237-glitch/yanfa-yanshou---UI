@@ -262,6 +262,7 @@ class InstallationTests(unittest.TestCase):
             self.assertTrue((skill / "tools/check_run.py").is_file())
             self.assertTrue((project / ".agents/skills/ui-acceptance/SKILL.md").is_file())
             self.assertIn(b"check_run.py", installed)
+            self.assertIn("自动复验通过仍标待验证".encode(), installed)
             install(project)
             self.assertEqual(override.read_bytes(), installed)
 
@@ -517,45 +518,41 @@ class ReportTests(unittest.TestCase):
             ImageDraw.Draw(after).rectangle((16, 100, 344, 280), fill="blue")
             after_path = root / "actual.png"
             after.save(after_path)
-            export(result, root / "after", after_path, after_path, xlsx=True,
+            design_after = Image.new("RGB", (360, 640), "white")
+            ImageDraw.Draw(design_after).rectangle((16, 100, 344, 280), fill="red")
+            design_after_path = root / "design.png"
+            design_after.save(design_after_path)
+            export(result, root / "after", design_after_path, after_path, xlsx=True,
                    previous_session=before_session, actual_snapshot=actual)
             acceptance = load_workbook(root / "after" / "issues.xlsx")
             self.assertEqual(acceptance.sheetnames, ["验收记录"])
-            self.assertIn("未发现已确认问题", acceptance["验收记录"]["C3"].value)
+            acceptance_sheet = acceptance["验收记录"]
+            self.assertEqual(acceptance_sheet["E2"].value, "待确认")
+            self.assertIn("属性复验已通过", acceptance_sheet["C2"].value)
+            self.assertIn("尚未完成人工视觉核对", acceptance_sheet["C2"].value)
+            self.assertEqual(len(acceptance_sheet._images), 1)
+            machine_review = json.loads((root / "after" / "review.json").read_text(encoding="utf-8"))
+            self.assertFalse(machine_review["coverage"]["complete"])
+            self.assertFalse(machine_review["coverage"]["visual_repair_review_complete"])
+            self.assertEqual(machine_review["visual_review_pending"], [old_finding["id"]])
             workbook = load_workbook(root / "after" / "已修复问题记录.xlsx")
+            self.assertEqual(workbook.sheetnames, ["已修复问题记录", "修复统计"])
             sheet = workbook["已修复问题记录"]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
                              ["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
-            self.assertEqual(sheet["E2"].value, "已修复")
-            self.assertEqual(sheet["A2"].value, "首页-答题情况")
-            self.assertEqual(sheet["D2"].font.name, "Arial Unicode MS")
-            self.assertEqual(sheet["B2"].value, "修复前局部图")
-            self.assertEqual(sheet["C2"].value, "修复后局部图")
-            self.assertIn("问题编号：UI-", sheet["D2"].value)
-            self.assertIn("答题情况中的环形图", sheet["D2"].value)
-            self.assertNotIn(".donut", sheet["D2"].value)
-            self.assertNotIn("css/style.css", sheet["D2"].value)
-            self.assertIn("设计要求：", sheet["D2"].value)
-            self.assertIn("修复前：", sheet["D2"].value)
-            self.assertIn("修复后：", sheet["D2"].value)
-            self.assertEqual(len(sheet._images), 2)
-            self.assertTrue(all(image.anchor.ext.cx / 9525 <= 180 for image in sheet._images))
-            self.assertEqual(sheet["A1"].fill.fgColor.rgb[-6:], "4E4B86")
-            anchors = {(image.anchor._from.col, image.anchor._from.row) for image in sheet._images}
-            self.assertEqual(anchors, {(1, 1), (2, 1)})
-            self.assertIn("相同页面状态和运行条件下复验通过", sheet["D2"].value)
-            full_page = workbook["修复前完整页面"]
-            self.assertEqual(full_page["B2"].value, "首页")
-            self.assertEqual(full_page["A1"].font.name, "Arial Unicode MS")
-            self.assertEqual(len(full_page._images), 1)
-            self.assertEqual(full_page._images[0].anchor._from.row, 4)
-            self.assertEqual(full_page._images[0].height / full_page._images[0].width, 1280 / 720)
-            self.assertEqual(full_page.page_setup.fitToHeight, 1)
-            self.assertTrue(sheet.sheet_properties.pageSetUpPr.fitToPage)
-            self.assertEqual(sheet.page_setup.orientation, "landscape")
-            self.assertEqual(sheet.page_setup.fitToWidth, 1)
-            self.assertEqual(workbook["修复统计"]["B4"].value, 1)
-            self.assertIn("研发代码定位", sheet["F2"].value)
+            self.assertEqual(sheet.max_row, 1)
+            self.assertEqual(len(sheet._images), 0)
+            self.assertEqual(workbook["修复统计"]["B3"].value,
+                             '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
+            self.assertEqual(workbook["修复统计"]["B4"].value, 0)
+            self.assertNotIn("修复前完整页面", workbook.sheetnames)
+            comparison_path = root / "after" / "evidence" / f"{old_finding['id']}-after-comparison.png"
+            runtime_path = root / "after" / "evidence" / f"{old_finding['id']}-after-runtime.png"
+            with Image.open(comparison_path) as comparison_image, Image.open(runtime_path) as runtime_image:
+                self.assertGreater(comparison_image.width, runtime_image.width)
+                panel_width = comparison_image.width // 2
+                self.assertNotEqual(comparison_image.getpixel((40, 40)),
+                                    comparison_image.getpixel((panel_width + 40, 40)))
 
     def test_missing_before_evidence_stays_pending_and_out_of_repaired_count(self):
         case, design, actual = snapshots()
@@ -573,15 +570,16 @@ class ReportTests(unittest.TestCase):
                    previous_session=before_session, actual_snapshot=actual)
             workbook = load_workbook(output / "已修复问题记录.xlsx")
             sheet = workbook["已修复问题记录"]
-            self.assertEqual(sheet["E2"].value, "待验证")
-            self.assertIn("缺少修复前局部截图证据", sheet["F2"].value)
-            self.assertIn("缺少修复前完整页面截图", sheet["F2"].value)
-            self.assertEqual(sheet["B2"].value, "缺少局部截图证据")
-            self.assertEqual(workbook["修复前完整页面"]["A4"].value, "缺少修复前完整页面截图证据")
+            self.assertEqual(sheet.max_row, 1)
+            self.assertNotIn("修复前完整页面", workbook.sheetnames)
             self.assertEqual(workbook["修复统计"]["B2"].value,
                              "=COUNTA('已修复问题记录'!A2:A1048576)")
             self.assertEqual(workbook["修复统计"]["B3"].value,
                              '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
+            acceptance = load_workbook(output / "issues.xlsx")["验收记录"]
+            self.assertEqual(acceptance["E2"].value, "待确认")
+            self.assertIn("缺少修复前局部截图证据", acceptance["F2"].value)
+            self.assertIn("缺少修复前完整页面截图", acceptance["F2"].value)
 
 
 if __name__=="__main__":
