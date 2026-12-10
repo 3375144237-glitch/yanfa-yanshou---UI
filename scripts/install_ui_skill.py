@@ -13,8 +13,9 @@ RULE = f"""{START}
 ## 按设计实现 UI
 
 - 新建或修改 UI 前，先读 [UI 实现规则]({SKILL.as_posix()}/SKILL.md) 和《问题与报错日志.md》，再读取 Figma 画板、评论及项目组件与平台规范。
-- 按 Skill 的设计、分模块运行对照、最终验收三个阶段执行；每一阶段运行随附的 `tools/check_run.py`，门禁通过前不跳到下一阶段。
-- 页面与约定状态可运行后，用已安装的 [UI 验收规则]({Path('.agents/skills/ui-acceptance').as_posix()}/SKILL.md) 独立验收。开发阶段的模块运行对照属于实现过程，不替代也不跳过最终验收。
+- 清单使用 schema_version 2；逐设计节点映射代码或素材，逐目标状态记录逐元素复核与运行证据。图片只允许对应 Figma 中明确设置导出属性的节点，未授权切图不能作为实现。
+- 按设计清单、分模块运行对照、最终验收三阶段执行，每阶段运行随附 `tools/check_run.py`；门禁通过前不跳步。旧版清单不能用于宣称完成。
+- 页面可运行后，用已安装的 [UI 验收规则]({Path('.agents/skills/ui-acceptance').as_posix()}/SKILL.md) 独立验收。最终回复主动总结阶段状态、逐节点覆盖数、未验收项和证据，不等用户追问。
 {END}
 """
 INSTALL_FILES = (

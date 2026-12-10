@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "project_root": "../..",
   "design": {
     "figma_url": "",
@@ -17,17 +17,26 @@
       "measurements": ""
     },
     "node_count": 0,
+    "node_snapshot": "design-node-snapshot.json",
+    "export_manifest": "design-export-manifest.json",
     "inventory": [
       {
         "id": "",
         "parent_id": null,
         "name": "",
         "kind": "",
+        "visibility_status": "read",
         "visible": true,
         "bbox": null,
-        "layout": {},
-        "design_status": "not_read",
-        "layout_status": "not_read",
+        "design_status": "unavailable",
+        "layout": null,
+        "layout_status": "unavailable",
+        "export_status": "unavailable",
+        "export_settings": null,
+        "rendering": {
+          "mode": "unresolved",
+          "reason": ""
+        },
         "reason": ""
       }
     ]
@@ -38,23 +47,37 @@
       "platform": "",
       "device": "",
       "viewport": "",
-      "states": []
+      "states": [
+        {"id": "default", "name": "默认态"}
+      ]
     }
   ],
   "modules": [
     {
       "id": "",
       "design_node_ids": [],
-      "status": "not_started",
+      "status": "blocked",
       "source_files": [],
       "reason": "",
-      "comparison": {
-        "status": "not_started",
-        "runtime": "",
-        "viewport": "",
-        "evidence": "",
-        "reason": ""
-      }
+      "comparisons": [
+        {
+          "target_id": "",
+          "state_id": "",
+          "status": "unavailable",
+          "runtime": "",
+          "viewport": "",
+          "reviewed_node_ids": [],
+          "unverified_node_ids": [],
+          "checks": {
+            "node_ids": [],
+            "required": ["presence", "content", "geometry", "layout", "layering", "assets", "text", "interaction", "continuity"],
+            "completed": [],
+            "not_applicable": {}
+          },
+          "evidence_by_node": [],
+          "reason": ""
+        }
+      ]
     }
   ],
   "final": {
@@ -62,15 +85,27 @@
     "retested_after_last_change": false,
     "source_files": [],
     "source_sha256": "",
-    "targets": [
+    "reviews": [
       {
         "target_id": "",
-        "status": "not_started",
-        "evidence": "",
+        "state_id": "",
+        "status": "unavailable",
+        "runtime": "",
+        "viewport": "",
+        "reviewed_node_ids": [],
+        "unverified_node_ids": [],
+        "checks": {
+          "node_ids": [],
+          "required": ["presence", "content", "geometry", "layout", "layering", "assets", "text", "interaction", "continuity"],
+          "completed": [],
+          "not_applicable": {}
+        },
+        "evidence_by_node": [],
         "reason": ""
       }
     ],
     "unresolved": [],
+    "skill_repairs": [],
     "repaired_issues_workbook": "",
     "acceptance_workbook": ""
   }

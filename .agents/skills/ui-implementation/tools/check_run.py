@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Check evidence completeness for a UI implementation run."""
+"""Validate an evidence-backed UI implementation run (schema version 2)."""
 
 import argparse
 import hashlib
 import json
 from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+from urllib.parse import unquote
 
 
 INSTRUCTION_STATES = {"read", "empty", "unavailable", "not_applicable"}
+NODE_STATES = {"read", "unavailable", "not_applicable"}
+RENDER_MODES = {"code", "asset", "covered", "platform", "unresolved", "not_rendered"}
+REVIEW_CHECKS = {"presence", "content", "geometry", "layout", "layering", "assets", "text", "interaction", "continuity"}
 
 
 def _relative_file(root, value, label, errors):
@@ -16,11 +21,11 @@ def _relative_file(root, value, label, errors):
         return None
     path = Path(value)
     if path.is_absolute():
-        errors.append(f"{label}: 请使用相对本地输出目录的路径")
+        errors.append(f"{label}: 请使用相对路径")
         return None
     resolved = (root / path).resolve()
     if not resolved.is_relative_to(root.resolve()):
-        errors.append(f"{label}: 路径不能指向本地输出目录之外")
+        errors.append(f"{label}: 路径不能指向指定根目录之外")
         return None
     if not resolved.is_file():
         errors.append(f"{label}: 文件不存在：{value}")
@@ -28,253 +33,639 @@ def _relative_file(root, value, label, errors):
     return resolved
 
 
-def source_digest(root, files, errors):
+def _source_digest(root, files, errors):
     digest = hashlib.sha256()
-    resolved_files = []
-    if not isinstance(files, list) or not files:
-        errors.append("final.source_files: 至少列出一个最终源码文件")
-        return ""
-    if not all(isinstance(value, str) for value in files):
-        errors.append("final.source_files: 路径必须是字符串")
+    if not isinstance(files, list) or not files or not all(isinstance(value, str) for value in files):
+        errors.append("final.source_files: 必须填写唯一的源码相对路径列表")
         return ""
     if len(set(files)) != len(files):
         errors.append("final.source_files: 路径必须唯一")
+    found = 0
     for value in sorted(set(files)):
         path = _relative_file(root, value, f"源码 {value}", errors)
         if path is None:
             continue
-        relative = path.relative_to(root.resolve()).as_posix()
-        digest.update(relative.encode("utf-8"))
+        digest.update(path.relative_to(root.resolve()).as_posix().encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())
-        resolved_files.append(relative)
-    if len(resolved_files) != len(set(files)):
-        errors.append("final.source_files: 路径必须唯一且全部存在")
-    return digest.hexdigest()
+        found += 1
+    return digest.hexdigest() if found == len(set(files)) else ""
 
 
-def validate(data, root, stage):
+def _xlsx_text(path, label, errors):
+    if path is None:
+        return ""
+    try:
+        with ZipFile(path) as archive:
+            names = [name for name in archive.namelist()
+                     if name == "xl/sharedStrings.xml" or name.startswith("xl/worksheets/sheet") and name.endswith(".xml")]
+            if not any(name.startswith("xl/worksheets/sheet") for name in names):
+                errors.append(f"{label}: XLSX 中没有工作表")
+                return ""
+            return _decode_xlsx_strings(archive, names)
+    except (OSError, BadZipFile) as exc:
+        errors.append(f"{label}: 不是可读取的 XLSX：{exc}")
+        return ""
+
+
+def _decode_xlsx_strings(archive, names):
+    import xml.etree.ElementTree as ET
+
+    ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    shared = []
+    if "xl/sharedStrings.xml" in names:
+        root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+        shared = ["".join(node.itertext()) for node in root.findall("s:si", ns)]
+    values = []
+    for name in names:
+        if not name.startswith("xl/worksheets/sheet"):
+            continue
+        root = ET.fromstring(archive.read(name))
+        for cell in root.findall(".//s:c", ns):
+            value = cell.find("s:v", ns)
+            inline = cell.find("s:is", ns)
+            if cell.get("t") == "s" and value is not None:
+                try:
+                    values.append(shared[int(value.text)])
+                except (ValueError, IndexError):
+                    continue
+            elif inline is not None:
+                values.append("".join(inline.itertext()))
+            elif value is not None:
+                values.append(value.text or "")
+    return "\n".join(values)
+
+
+def source_digest(root, files, errors):
+    """Public helper used by the CLI and tests."""
+    return _source_digest(root, files, errors)
+
+
+def _read_export_manifest(output_root, design, errors):
+    path = _relative_file(output_root, design.get("export_manifest"), "design.export_manifest", errors)
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"design.export_manifest: 无法读取 JSON：{exc}")
+        return {}
+    exports = data.get("exports") if isinstance(data, dict) else None
+    if not isinstance(exports, list):
+        errors.append("design.export_manifest: exports 必须是列表；无切图时使用空列表")
+        return {}
+    result = {}
+    for index, item in enumerate(exports):
+        if (not isinstance(item, dict) or not item.get("node_id")
+                or item.get("property") != "exportSettings"
+                or not isinstance(item.get("settings"), list) or not item["settings"]
+                or not isinstance(item.get("formats"), list) or not item["formats"]
+                or not item.get("source_url") or not item.get("evidence")):
+            errors.append(f"design.export_manifest.exports[{index}]: 需要 node_id、source_url、evidence、property=exportSettings、settings 和 formats")
+            continue
+        source_url = unquote(item["source_url"])
+        if item["node_id"].replace(":", "-") not in source_url.replace(":", "-"):
+            errors.append(f"design.export_manifest.exports[{index}].source_url: 链接必须指向该导出节点")
+        evidence_path = _relative_file(output_root, item["evidence"], f"design.export_manifest.exports[{index}].evidence", errors)
+        if evidence_path is not None:
+            try:
+                evidence_data = json.loads(evidence_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                errors.append(f"design.export_manifest.exports[{index}].evidence: 必须是保存的 Figma 节点 JSON：{exc}")
+            else:
+                source_settings = _find_node_export_settings(evidence_data, item["node_id"])
+                if source_settings != item["settings"]:
+                    errors.append(f"design.export_manifest.exports[{index}].evidence: Figma 节点读取结果未找到相同的 exportSettings")
+        node_id = item["node_id"]
+        if node_id in result:
+            errors.append(f"design.export_manifest: 重复导出节点 {node_id}")
+        result[node_id] = item
+    return result
+
+
+def _find_node_export_settings(value, node_id):
+    if isinstance(value, dict):
+        if value.get("id") == node_id and "exportSettings" in value:
+            return value["exportSettings"]
+        for child in value.values():
+            found = _find_node_export_settings(child, node_id)
+            if found is not None:
+                return found
+    elif isinstance(value, list):
+        for child in value:
+            found = _find_node_export_settings(child, node_id)
+            if found is not None:
+                return found
+    return None
+
+
+def _validate_instructions(design, errors):
+    instructions = design.get("instructions")
+    notes = design.get("instruction_notes")
+    if not isinstance(instructions, dict) or not isinstance(notes, dict):
+        errors.append("design.instructions/instruction_notes: 必须分别记录 Comment、Annotation、Measurement")
+        return
+    for name in ("comments", "annotations", "measurements"):
+        if instructions.get(name) not in INSTRUCTION_STATES:
+            errors.append(f"design.instructions.{name}: 标记 read、empty、unavailable 或 not_applicable")
+        if instructions.get(name) == "unavailable" and not notes.get(name):
+            errors.append(f"design.instruction_notes.{name}: 无法读取时写原因和受影响范围")
+
+
+def _read_node_snapshot(output_root, design, errors):
+    path = _relative_file(output_root, design.get("node_snapshot"), "design.node_snapshot", errors)
+    if path is None:
+        return {}
+    try:
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        errors.append(f"design.node_snapshot: 无法读取 JSON：{exc}")
+        return {}
+    if not isinstance(snapshot, dict):
+        errors.append("design.node_snapshot: 必须是 Figma 节点清单对象")
+        return {}
+    if snapshot.get("figma_url") != design.get("figma_url") or snapshot.get("page") != design.get("page"):
+        errors.append("design.node_snapshot: 设计链接和页面必须与清单一致")
+    nodes = snapshot.get("nodes")
+    if not isinstance(nodes, list) or len(nodes) != snapshot.get("node_count") or len(nodes) != design.get("node_count"):
+        errors.append("design.node_snapshot: 原始核对节点数、node_count、inventory 必须一致")
+        return {}
+    result = {}
+    for index, node in enumerate(nodes):
+        if not isinstance(node, dict) or not isinstance(node.get("id"), str) or not node["id"]:
+            errors.append(f"design.node_snapshot.nodes[{index}]: 缺少节点 ID")
+            continue
+        if node["id"] in result:
+            errors.append(f"design.node_snapshot.nodes[{index}]: 重复节点 ID {node['id']}")
+        result[node["id"]] = node
+        for field in ("parent_id", "name", "kind", "visibility_status", "visible", "bbox", "design_status", "layout", "layout_status", "export_settings", "export_status"):
+            if field not in node:
+                errors.append(f"design.node_snapshot.nodes[{index}]: 缺少 {field}")
+    if len(result) != design.get("node_count"):
+        errors.append("design.node_snapshot: 节点 ID 必须唯一且数量匹配")
+    return result
+
+
+def _node_scope(inventory):
+    return {node["id"] for node in inventory
+            if isinstance(node, dict) and isinstance(node.get("id"), str)
+            and (node.get("visible") is True or node.get("visibility_status") == "unavailable")}
+
+
+def _validate_rendering(node, node_by_id, exports, project_root, output_root, index, errors):
+    label = f"design.inventory[{index}]"
+    rendering = node.get("rendering")
+    if not isinstance(rendering, dict) or rendering.get("mode") not in RENDER_MODES:
+        errors.append(f"{label}.rendering: 必须记录 code、asset、covered、platform、unresolved 或 not_rendered")
+        return
+    mode = rendering["mode"]
+    if node.get("visible") is False:
+        if mode != "not_rendered" or not rendering.get("reason"):
+            errors.append(f"{label}.rendering: 隐藏节点须标 not_rendered 并说明原因")
+        return
+    if mode in {"code", "platform"}:
+        refs = rendering.get("code_refs")
+        if not isinstance(refs, list) or not refs:
+            errors.append(f"{label}.rendering.code_refs: 代码实现需记录源码文件和组件/选择器")
+        else:
+            for ref_index, ref in enumerate(refs):
+                if not isinstance(ref, dict) or not ref.get("locator"):
+                    errors.append(f"{label}.rendering.code_refs[{ref_index}]: 需要 locator")
+                    continue
+                _relative_file(project_root, ref.get("file"), f"{label} 源码映射", errors)
+    elif mode == "asset":
+        export_id = rendering.get("export_node_id")
+        if export_id != node.get("id"):
+            errors.append(f"{label}.rendering: 图片必须对应本节点明确标记的导出节点 ID")
+        settings = node.get("export_settings")
+        if node.get("export_status") != "read" or not isinstance(settings, list) or not settings:
+            errors.append(f"{label}.export_settings: 图片使用要求本节点已读取到非空 Figma 导出设置")
+        entry = exports.get(export_id)
+        if entry is None:
+            errors.append(f"{label}.rendering: Figma 导出清单中没有节点 {export_id}；未标记导出属性不能贴图")
+        else:
+            if entry.get("settings") != settings:
+                errors.append(f"{label}.rendering: 导出清单设置与本节点读取到的 Figma export_settings 不一致")
+            if not isinstance(rendering.get("format"), str) or rendering["format"] not in entry.get("formats", []):
+                errors.append(f"{label}.rendering.format: 必须匹配该节点的 Figma 导出格式")
+            setting_formats = set()
+            for item in settings or []:
+                setting_format = item.get("format") if isinstance(item, dict) else item
+                if isinstance(setting_format, str):
+                    setting_formats.add(setting_format)
+            if rendering.get("format") not in setting_formats:
+                errors.append(f"{label}.rendering.format: 必须出现在本节点读取到的 export_settings 中")
+            image_file = rendering.get("file")
+            if entry.get("file") != image_file:
+                errors.append(f"{label}.rendering.file: 必须与 Figma 导出清单的节点资源一致")
+            _relative_file(project_root, image_file, f"{label} 导出素材", errors)
+    elif mode == "covered":
+        ancestor_id = rendering.get("covered_by_node_id")
+        ancestor = node_by_id.get(ancestor_id)
+        if not ancestor or ancestor.get("rendering", {}).get("mode") != "asset" or not rendering.get("reason"):
+            errors.append(f"{label}.rendering: covered 只能引用有导出标记的祖先素材节点，并说明无法单独实现的原因")
+        elif node.get("kind", "").upper() == "TEXT":
+            errors.append(f"{label}.rendering: 可编辑文字必须用代码，不能藏在祖先切图里")
+        else:
+            current = node.get("parent_id")
+            ancestors = set()
+            while current in node_by_id and current not in ancestors:
+                ancestors.add(current)
+                current = node_by_id[current].get("parent_id")
+            if ancestor_id not in ancestors:
+                errors.append(f"{label}.rendering.covered_by_node_id: 被引用节点不是本节点祖先")
+    elif mode == "unresolved" and not rendering.get("reason"):
+        errors.append(f"{label}.rendering.reason: 未解决节点说明缺口")
+
+
+def _validate_review(review, label, expected_nodes, output_root, errors):
+    if not isinstance(review, dict):
+        errors.append(f"{label}: 格式错误")
+        return
+    status = review.get("status")
+    reviewed = review.get("reviewed_node_ids")
+    unverified = review.get("unverified_node_ids")
+    if not isinstance(reviewed, list) or not isinstance(unverified, list):
+        errors.append(f"{label}: 必须列 reviewed_node_ids 和 unverified_node_ids")
+        reviewed, unverified = [], []
+    if len(set(reviewed)) != len(reviewed) or len(set(unverified)) != len(unverified):
+        errors.append(f"{label}: 节点 ID 不得重复")
+    if set(reviewed) & set(unverified):
+        errors.append(f"{label}: 同一节点不能同时标为已核对和未验收")
+    if set(reviewed) | set(unverified) != expected_nodes:
+        missing = expected_nodes - set(reviewed) - set(unverified)
+        extra = (set(reviewed) | set(unverified)) - expected_nodes
+        errors.append(f"{label}: 必须覆盖该模块全部范围节点；缺少={sorted(missing)}，范围外={sorted(extra)}")
+    if status in {"compared", "partial"}:
+        if not review.get("runtime") or not review.get("viewport"):
+            errors.append(f"{label}: 已对照项须填写运行环境和视口")
+        if status == "compared" and unverified:
+            errors.append(f"{label}: 有未验收节点时不能标 compared")
+        if status == "partial" and not unverified:
+            errors.append(f"{label}: partial 必须列出未验收节点")
+        if status == "partial" and not reviewed:
+            errors.append(f"{label}: 没有任何逐项核对节点时应标 unavailable")
+        evidence = review.get("evidence_by_node")
+        if not isinstance(evidence, list):
+            errors.append(f"{label}.evidence_by_node: 每个已核对元素都需要独立局部证据")
+            evidence = []
+        evidence_ids = []
+        evidence_paths = []
+        for evidence_index, item in enumerate(evidence):
+            evidence_label = f"{label}.evidence_by_node[{evidence_index}]"
+            if not isinstance(item, dict) or not item.get("node_id"):
+                errors.append(f"{evidence_label}: 需要 node_id 和局部证据路径")
+                continue
+            evidence_ids.append(item["node_id"])
+            evidence_paths.append(item.get("path"))
+            _relative_file(output_root, item.get("path"), f"{evidence_label}.path", errors)
+        if set(evidence_ids) != set(reviewed) or len(evidence_ids) != len(set(evidence_ids)):
+            errors.append(f"{label}.evidence_by_node: 必须和 reviewed_node_ids 一对一对应")
+        if len(evidence_paths) != len(set(evidence_paths)):
+            errors.append(f"{label}.evidence_by_node: 每个元素需有独立局部证据文件，不能用一张总图复用")
+        checks = review.get("checks")
+        if not isinstance(checks, dict):
+            errors.append(f"{label}.checks: 必须逐类记录复核项")
+        else:
+            if set(checks.get("node_ids", [])) != set(reviewed):
+                errors.append(f"{label}.checks.node_ids: 必须与已逐项核对的节点完全一致")
+            required = set(checks.get("required", []))
+            completed = set(checks.get("completed", []))
+            n_a = checks.get("not_applicable", {})
+            if required != REVIEW_CHECKS:
+                errors.append(f"{label}.checks.required: 必须声明完整复核项 {sorted(REVIEW_CHECKS)}")
+            if completed - REVIEW_CHECKS or (isinstance(n_a, dict) and set(n_a) - REVIEW_CHECKS):
+                errors.append(f"{label}.checks: 存在未知复核项")
+            if not isinstance(n_a, dict) or completed & set(n_a):
+                errors.append(f"{label}.checks: 每项必须在 completed 或 not_applicable 中且不能重复")
+            if REVIEW_CHECKS - completed - set(n_a if isinstance(n_a, dict) else {}):
+                errors.append(f"{label}.checks: 存在未完成检查项")
+            if not isinstance(n_a, dict) or any(not n_a.get(key) for key in n_a):
+                errors.append(f"{label}.checks.not_applicable: 不适用项必须逐项说明理由")
+    elif status == "unavailable":
+        if not review.get("reason"):
+            errors.append(f"{label}.reason: 无法核对时说明原因")
+        if reviewed:
+            errors.append(f"{label}: unavailable 不得声称已核对节点")
+        checks = review.get("checks")
+        if not isinstance(checks, dict) or checks.get("node_ids") != []:
+            errors.append(f"{label}.checks: unavailable 必须使用空 node_ids")
+        if review.get("evidence_by_node") not in ([], None):
+            errors.append(f"{label}.evidence_by_node: unavailable 不能附已核对元素证据")
+    else:
+        errors.append(f"{label}.status: 标记 compared 或 unavailable")
+
+
+def validate(data, output_root, stage):
     errors = []
-    if not isinstance(data, dict) or data.get("schema_version") != 1:
-        return ["清单格式错误：schema_version 必须为 1"]
+    if not isinstance(data, dict) or data.get("schema_version") != 2:
+        version = data.get("schema_version") if isinstance(data, dict) else None
+        return [f"清单版本 {version!r} 不受支持；请复制当前 schema_version 2 模板重建，旧版宽松清单不能用于宣称完成"]
 
-    design = data.get("design", {})
+    design = data.get("design")
     if not isinstance(design, dict):
         return ["design: 必须是对象"]
     project_value = data.get("project_root")
-    if not isinstance(project_value, str) or not project_value:
-        errors.append("project_root: 填写相对清单目录的研发项目路径")
-        project_root = root
+    if not isinstance(project_value, str) or not project_value or Path(project_value).is_absolute():
+        errors.append("project_root: 必须填写相对清单目录的项目路径")
+        project_root = output_root
     else:
-        project_path = Path(project_value)
-        if project_path.is_absolute():
-            errors.append("project_root: 必须相对清单目录填写")
-        project_root = (root / project_path).resolve()
+        project_root = (output_root / project_value).resolve()
         if not project_root.is_dir():
-            errors.append("project_root: 研发项目目录不存在")
+            errors.append("project_root: 项目目录不存在")
     for field in ("figma_url", "page", "version", "units"):
         if not isinstance(design.get(field), str) or not design[field].strip():
-            errors.append(f"design.{field}: 必须填写真实设计依据")
-    instructions = design.get("instructions", {})
-    instruction_notes = design.get("instruction_notes", {})
-    for name in ("comments", "annotations", "measurements"):
-        if instructions.get(name) not in INSTRUCTION_STATES - {"not_read"}:
-            errors.append(f"design.instructions.{name}: 当前为 {instructions.get(name)!r}；标记 read、empty、unavailable 或 not_applicable")
-        elif instructions.get(name) == "unavailable" and not instruction_notes.get(name):
-            errors.append(f"design.instruction_notes.{name}: 不可读取时说明工具或权限原因")
+            errors.append(f"design.{field}: 必须填写真实依据")
+    _validate_instructions(design, errors)
+    snapshot_nodes = _read_node_snapshot(output_root, design, errors)
+    exports = _read_export_manifest(output_root, design, errors)
 
     inventory = design.get("inventory")
     if not isinstance(inventory, list) or not inventory or len(inventory) != design.get("node_count"):
-        errors.append("design.inventory: 条目数必须与节点树核对后的 node_count 一致")
+        errors.append("design.inventory: 必须逐节点列出，条目数与核实后的 node_count 一致")
         inventory = inventory if isinstance(inventory, list) else []
-    node_ids = set()
+    node_by_id = {}
     for index, node in enumerate(inventory):
         label = f"design.inventory[{index}]"
         if not isinstance(node, dict) or not isinstance(node.get("id"), str) or not node["id"]:
             errors.append(f"{label}: 缺少设计节点 ID")
             continue
-        if node["id"] in node_ids:
+        if node["id"] in node_by_id:
             errors.append(f"{label}: 重复节点 ID {node['id']}")
-        node_ids.add(node["id"])
-        for field in ("parent_id", "name", "visible", "kind", "design_status", "layout_status"):
+        node_by_id[node["id"]] = node
+        for field in ("parent_id", "name", "kind", "visibility_status", "design_status", "layout_status", "export_status", "export_settings", "rendering"):
             if field not in node:
                 errors.append(f"{label}: 缺少 {field}")
-        if node.get("design_status") not in {"read", "unavailable", "not_applicable"}:
-            errors.append(f"{label}.design_status: 记录 read/unavailable/not_applicable")
-        if node.get("layout_status") not in {"read", "unavailable", "not_applicable"}:
-            errors.append(f"{label}.layout_status: 记录 read/unavailable/not_applicable")
-        if not isinstance(node.get("visible"), bool):
-            errors.append(f"{label}.visible: 必须记录 true 或 false")
+        if node.get("visibility_status") not in {"read", "unavailable"}:
+            errors.append(f"{label}.visibility_status: 必须记录实际可见性或 unavailable")
+        if node.get("visibility_status") == "unavailable" and node.get("visible") is not None:
+            errors.append(f"{label}.visible: 可见性不可读时必须为 null")
+        if node.get("visibility_status") == "read" and not isinstance(node.get("visible"), bool):
+            errors.append(f"{label}.visible: 必须记录真实 true/false")
+        if node.get("design_status") not in NODE_STATES or node.get("layout_status") not in NODE_STATES:
+            errors.append(f"{label}: design_status/layout_status 必须记录 read、unavailable 或 not_applicable")
         if node.get("design_status") == "read":
             bbox = node.get("bbox")
-            if not isinstance(bbox, dict) or not all(isinstance(bbox.get(key), (int, float)) for key in ("x", "y", "width", "height")):
-                errors.append(f"{label}.bbox: 记录实际读到的 x/y/width/height；不可读取时不要标 read")
+            if not isinstance(bbox, dict) or not all(isinstance(bbox.get(k), (int, float)) for k in ("x", "y", "width", "height")):
+                errors.append(f"{label}.bbox: read 状态必须有实际边界值")
         if node.get("layout_status") == "read" and not isinstance(node.get("layout"), dict):
-            errors.append(f"{label}.layout: 记录实际读到的布局属性")
-        if node.get("layout_status") == "read" and not node.get("layout"):
-            errors.append(f"{label}.layout: 属性为空时标记 unavailable/not_applicable 并说明原因")
-        if (node.get("design_status") != "read" or node.get("layout_status") != "read" or node.get("visible") is False) and not node.get("reason"):
-            errors.append(f"{label}.reason: 未读取、不适用或隐藏排除项需说明原因")
+            errors.append(f"{label}.layout: read 状态必须记录布局属性")
+        if node.get("export_status") not in NODE_STATES:
+            errors.append(f"{label}.export_status: 记录导出属性读取状态")
+        if node.get("export_status") == "read" and not isinstance(node.get("export_settings"), list):
+            errors.append(f"{label}.export_settings: read 状态必须为列表")
+        if (node.get("visibility_status") != "read" or node.get("design_status") != "read" or node.get("layout_status") != "read" or node.get("export_status") != "read") and not node.get("reason"):
+            errors.append(f"{label}.reason: 未读取/不适用属性说明原因")
     for node in inventory:
-        if isinstance(node, dict) and node.get("parent_id") is not None and node.get("parent_id") not in node_ids:
+        if not isinstance(node, dict):
+            continue
+        parent_id = node.get("parent_id")
+        if parent_id is not None and parent_id not in node_by_id:
             errors.append(f"design.inventory: 节点 {node.get('id')} 的父节点不在清单中")
+        source = snapshot_nodes.get(node.get("id"))
+        if source is None:
+            errors.append(f"design.inventory: 节点 {node.get('id')} 不在保存的 Figma 节点读取结果中")
+            continue
+        for field in ("parent_id", "name", "kind", "visibility_status", "visible", "design_status", "layout_status", "export_status"):
+            if node.get(field) != source.get(field):
+                errors.append(f"design.inventory[{node.get('id')}].{field}: 与保存的 Figma 节点读取结果不一致")
+        for field, status_field in (("bbox", "design_status"), ("layout", "layout_status"), ("export_settings", "export_status")):
+            if node.get(status_field) == "read" and node.get(field) != source.get(field):
+                errors.append(f"design.inventory[{node.get('id')}].{field}: 与保存的 Figma 节点读取结果不一致")
+    if set(snapshot_nodes) != set(node_by_id):
+        errors.append("design.inventory: 必须和保存的 Figma 节点读取结果逐 ID 一一对应")
+    for index, node in enumerate(inventory):
+        if isinstance(node, dict):
+            _validate_rendering(node, node_by_id, exports, project_root, output_root, index, errors)
 
     targets = data.get("targets")
     if not isinstance(targets, list) or not targets:
-        errors.append("targets: 至少列出一个目标平台/状态")
-        targets = targets if isinstance(targets, list) else []
-    target_ids = set()
+        errors.append("targets: 至少列出一个平台/设备/目标状态")
+        targets = []
+    target_by_id = {}
+    expected_pairs = set()
     for index, target in enumerate(targets):
         label = f"targets[{index}]"
-        if not isinstance(target, dict):
+        if not isinstance(target, dict) or not all(target.get(k) for k in ("id", "platform", "device", "viewport")):
+            errors.append(f"{label}: 需要 id、platform、device、viewport")
+            continue
+        if target["id"] in target_by_id:
+            errors.append(f"{label}.id: 重复目标 ID")
+        target_by_id[target["id"]] = target
+        states = target.get("states")
+        if not isinstance(states, list) or not states:
+            errors.append(f"{label}.states: 至少列出一个实际目标状态")
+            continue
+        state_ids = set()
+        for state in states:
+            if not isinstance(state, dict) or not state.get("id") or not state.get("name"):
+                errors.append(f"{label}.states: 每个状态需要稳定 id 和名称")
+                continue
+            if state["id"] in state_ids:
+                errors.append(f"{label}.states: 重复状态 ID")
+            state_ids.add(state["id"])
+            expected_pairs.add((target["id"], state["id"]))
+
+    scope = _node_scope(inventory)
+    if stage == "design":
+        if errors:
+            return errors
+        return []
+
+    modules = data.get("modules")
+    if not isinstance(modules, list) or not modules:
+        errors.append("modules: 必须逐模块映射设计节点和目标状态")
+        modules = []
+    module_by_id = {}
+    assigned = {}
+    for index, module in enumerate(modules):
+        label = f"modules[{index}]"
+        if not isinstance(module, dict) or not module.get("id"):
+            errors.append(f"{label}: 缺少模块 ID")
+            continue
+        mid = module["id"]
+        if mid in module_by_id:
+            errors.append(f"{label}.id: 重复模块 ID")
+        module_by_id[mid] = module
+        ids = module.get("design_node_ids")
+        if not isinstance(ids, list) or not ids or len(ids) != len(set(ids)):
+            errors.append(f"{label}.design_node_ids: 需列出唯一节点 ID")
+            ids = []
+        for node_id in ids:
+            if node_id not in scope:
+                errors.append(f"{label}.design_node_ids: {node_id} 不在可见/可见性未知范围内")
+            if node_id in assigned:
+                errors.append(f"节点 {node_id} 被重复分配给 {assigned[node_id]} 和 {mid}")
+            assigned[node_id] = mid
+        if module.get("status") not in {"complete", "partial", "blocked"}:
+            errors.append(f"{label}.status: 标记 complete、partial 或 blocked")
+        if module.get("status") in {"partial", "blocked"} and not module.get("reason"):
+            errors.append(f"{label}.reason: partial/blocked 时说明缺口")
+        source_files = module.get("source_files", [])
+        if not isinstance(source_files, list) or not source_files:
+            errors.append(f"{label}.source_files: 列出本模块真实源码")
+        else:
+            for source in source_files:
+                _relative_file(project_root, source, f"{label} 源码", errors)
+        comparisons = module.get("comparisons")
+        if not isinstance(comparisons, list):
+            errors.append(f"{label}.comparisons: 每个目标状态分别记录运行对照")
+            comparisons = []
+        actual_pairs = set()
+        module_scope = set(ids) & scope
+        for review_index, review in enumerate(comparisons):
+            review_label = f"{label}.comparisons[{review_index}]"
+            if not isinstance(review, dict):
+                errors.append(f"{review_label}: 格式错误")
+                continue
+            pair = (review.get("target_id"), review.get("state_id"))
+            if pair not in expected_pairs:
+                errors.append(f"{review_label}: 引用了未声明目标状态 {pair}")
+            if pair in actual_pairs:
+                errors.append(f"{review_label}: 目标状态重复")
+            actual_pairs.add(pair)
+            _validate_review(review, review_label, module_scope, output_root, errors)
+        review_statuses = {review.get("status") for review in comparisons if isinstance(review, dict)}
+        if module.get("status") == "complete" and review_statuses != {"compared"}:
+            errors.append(f"{label}: complete 需要所有目标状态逐项对照完成")
+        if module.get("status") == "blocked" and review_statuses != {"unavailable"}:
+            errors.append(f"{label}: blocked 需要所有目标状态都记录 unavailable")
+        if module.get("status") == "partial" and not review_statuses.intersection({"partial", "unavailable"}):
+            errors.append(f"{label}: partial 必须有未验收或无法运行的目标状态")
+        if stage in {"implementation", "final"} and actual_pairs != expected_pairs:
+            errors.append(f"{label}.comparisons: 必须覆盖每个声明目标状态；缺少 {sorted(expected_pairs - actual_pairs)}")
+    if stage in {"implementation", "final"}:
+        missing = scope - set(assigned)
+        if missing:
+            errors.append("modules: 可见/可见性未知节点未映射 " + ", ".join(sorted(missing)))
+
+    if stage != "final":
+        return errors
+    final = data.get("final")
+    if not isinstance(final, dict):
+        return errors + ["final: 必须是对象"]
+    if final.get("review_complete") is not True or final.get("retested_after_last_change") is not True:
+        errors.append("final: 必须确认最后一次修改后完成最终逐项复验")
+    digest = _source_digest(project_root, final.get("source_files"), errors)
+    if not digest or digest != final.get("source_sha256"):
+        errors.append("final.source_sha256: 与当前最终源码不一致")
+    final_reviews = final.get("reviews")
+    if not isinstance(final_reviews, list):
+        errors.append("final.reviews: 每个目标状态都需要独立最终验收记录")
+        final_reviews = []
+    final_pairs = set()
+    for index, review in enumerate(final_reviews):
+        label = f"final.reviews[{index}]"
+        if not isinstance(review, dict):
             errors.append(f"{label}: 格式错误")
             continue
-        for field in ("id", "platform", "device", "viewport", "states"):
-            if not target.get(field):
-                errors.append(f"{label}.{field}: 必须填写")
-        if target.get("id") in target_ids:
-            errors.append(f"{label}.id: 重复目标 ID")
-        target_ids.add(target.get("id"))
-        if not isinstance(target.get("states"), list) or not target["states"]:
-            errors.append(f"{label}.states: 至少列出一个设计状态")
-
-    if stage in {"implementation", "final"}:
-        modules = data.get("modules")
-        if not isinstance(modules, list) or not modules:
-            errors.append("modules: 必须逐模块记录实现和运行对照")
-            modules = modules if isinstance(modules, list) else []
-        mapped_nodes = set()
-        module_ids = set()
-        for index, module in enumerate(modules):
-            label = f"modules[{index}]"
-            if not isinstance(module, dict):
-                errors.append(f"{label}: 格式错误")
-                continue
-            if not module.get("id"):
-                errors.append(f"{label}.id: 缺少模块 ID")
-            elif module["id"] in module_ids:
-                errors.append(f"{label}.id: 重复模块 ID")
-            else:
-                module_ids.add(module["id"])
-            ids = module.get("design_node_ids", [])
-            if not isinstance(ids, list) or not ids:
-                errors.append(f"{label}.design_node_ids: 没有映射设计节点")
-                ids = []
-            if not all(isinstance(node_id, str) for node_id in ids):
-                errors.append(f"{label}.design_node_ids: 节点 ID 必须是字符串")
-            else:
-                mapped_nodes.update(ids)
-            status = module.get("status")
-            if status not in {"complete", "blocked"}:
-                errors.append(f"{label}.status: 标记 complete 或 blocked")
-            if status == "blocked" and not module.get("reason"):
-                errors.append(f"{label}.reason: 阻塞时说明原因")
-            if status == "complete":
-                source_files = module.get("source_files", [])
-                if not source_files:
-                    errors.append(f"{label}.source_files: 标记实际源码位置")
-                for source in source_files:
-                    _relative_file(project_root, source, f"{label} 源码", errors)
-            comparison = module.get("comparison", {})
-            if comparison.get("status") == "compared":
-                _relative_file(root, comparison.get("evidence"), f"{label} 对照证据", errors)
-                if not comparison.get("runtime") or not comparison.get("viewport"):
-                    errors.append(f"{label}.comparison: 记录运行环境和视口")
-                if status != "complete":
-                    errors.append(f"{label}: 有运行对照结果时状态应为 complete")
-            elif comparison.get("status") == "unavailable":
-                if not comparison.get("reason"):
-                    errors.append(f"{label}.comparison.reason: 说明无法运行/对照的原因")
-                if status != "blocked":
-                    errors.append(f"{label}: 无法运行对照时状态应为 blocked")
-            else:
-                errors.append(f"{label}.comparison.status: 标记 compared 或 unavailable")
-        visible_ids = {node["id"] for node in inventory if isinstance(node, dict) and node.get("visible") is True and node.get("design_status") != "not_applicable"}
-        missing = visible_ids - mapped_nodes
-        if missing:
-            errors.append("modules: 尚未映射可见设计节点 " + ", ".join(sorted(missing)))
-        unknown = mapped_nodes - node_ids
-        if unknown:
-            errors.append("modules: 包含清单外的设计节点 " + ", ".join(sorted(unknown)))
-
-    if stage == "final":
-        final = data.get("final", {})
-        if not isinstance(final, dict):
-            return errors + ["final: 必须是对象"]
-        if final.get("review_complete") is not True:
-            errors.append("final.review_complete: 最终逐元素验收尚未确认完成")
-        if final.get("retested_after_last_change") is not True:
-            errors.append("final.retested_after_last_change: 最后一次 UI 修改后尚未重新验收")
-        digest = source_digest(project_root, final.get("source_files", []), errors)
-        if not digest or digest != final.get("source_sha256"):
-            errors.append("final.source_sha256: 与当前源码不一致；记录最终哈希并重新验收")
-        final_targets = final.get("targets", [])
-        if not isinstance(final_targets, list):
-            errors.append("final.targets: 必须是列表")
-            final_targets = []
-        final_ids = {item.get("target_id") for item in final_targets if isinstance(item, dict)}
-        if final_ids != target_ids:
-            errors.append("final.targets: 必须覆盖全部已声明目标 ID，且不能多报目标")
-        for index, item in enumerate(final_targets):
-            label = f"final.targets[{index}]"
-            if item.get("status") == "verified":
-                _relative_file(root, item.get("evidence"), f"{label} 验收证据", errors)
-            elif item.get("status") == "unverified":
-                if not item.get("reason"):
-                    errors.append(f"{label}.reason: 未验收时说明原因")
-            else:
-                errors.append(f"{label}.status: 标记 verified 或 unverified")
-        if not isinstance(final.get("unresolved"), list):
-            errors.append("final.unresolved: 使用列表记录遗留问题/未验收范围")
-            unresolved = []
-        else:
-            unresolved = final["unresolved"]
-        unresolved_ids = set()
-        for index, item in enumerate(unresolved):
-            if not isinstance(item, dict) or not item.get("id") or not item.get("reason"):
-                errors.append(f"final.unresolved[{index}]: 每项记录 id 和 reason")
-                continue
-            unresolved_ids.add(item["id"])
-        blocked_ids = {module.get("id") for module in data.get("modules", [])
-                       if isinstance(module, dict) and module.get("status") == "blocked"}
-        if blocked_ids - unresolved_ids:
-            errors.append("final.unresolved: 必须列出每个 blocked 模块 " + ", ".join(sorted(blocked_ids - unresolved_ids)))
-        for field in ("repaired_issues_workbook", "acceptance_workbook"):
-            _relative_file(root, final.get(field), f"final.{field}", errors)
-
+        pair = (review.get("target_id"), review.get("state_id"))
+        if pair not in expected_pairs:
+            errors.append(f"{label}: 引用了未声明目标状态")
+        if pair in final_pairs:
+            errors.append(f"{label}: 目标状态重复")
+        final_pairs.add(pair)
+        _validate_review(review, label, scope, output_root, errors)
+        if review.get("status") == "compared" and review.get("unverified_node_ids"):
+            errors.append(f"{label}: 有未验收元素时不能标 compared")
+    if final_pairs != expected_pairs:
+        errors.append(f"final.reviews: 必须覆盖全部目标状态；缺少 {sorted(expected_pairs - final_pairs)}")
+    unresolved = final.get("unresolved")
+    if not isinstance(unresolved, list):
+        errors.append("final.unresolved: 必须是逐项记录列表")
+        unresolved = []
+    unresolved_ids = set()
+    acceptance_book = _relative_file(output_root, final.get("acceptance_workbook"), "final.acceptance_workbook", errors)
+    acceptance_text = _xlsx_text(acceptance_book, "final.acceptance_workbook", errors)
+    for index, issue in enumerate(unresolved):
+        label = f"final.unresolved[{index}]"
+        if not isinstance(issue, dict) or not issue.get("id") or not issue.get("reason"):
+            errors.append(f"{label}: 需要稳定 ID 和原因")
+            continue
+        if issue["id"] in unresolved_ids:
+            errors.append(f"{label}: 问题 ID 重复")
+        unresolved_ids.add(issue["id"])
+        if issue["id"] not in acceptance_text:
+            errors.append(f"{label}: 问题 ID 未出现在 UI 验收工作簿中")
+        if not isinstance(issue.get("node_ids"), list) or not set(issue["node_ids"]).issubset(scope):
+            errors.append(f"{label}.node_ids: 必须映射到清单中的节点")
+    unverified_final = {node_id for review in final_reviews if isinstance(review, dict)
+                       for node_id in review.get("unverified_node_ids", [])}
+    documented_unverified = {node_id for issue in unresolved if isinstance(issue, dict)
+                             for node_id in issue.get("node_ids", [])}
+    if unverified_final - documented_unverified:
+        errors.append("final.unresolved: 每个未验收节点都必须关联到覆盖汇总/验收台账；缺少 "
+                      + ", ".join(sorted(unverified_final - documented_unverified)))
+    repairs = final.get("skill_repairs")
+    if not isinstance(repairs, list):
+        errors.append("final.skill_repairs: 必须列出本轮 Skill 修复的唯一问题 ID；无修复时用空列表")
+        repairs = []
+    repair_ids = set()
+    repaired_book = _relative_file(output_root, final.get("repaired_issues_workbook"), "final.repaired_issues_workbook", errors)
+    repaired_text = _xlsx_text(repaired_book, "final.repaired_issues_workbook", errors)
+    for index, repair in enumerate(repairs):
+        label = f"final.skill_repairs[{index}]"
+        if not isinstance(repair, dict) or not repair.get("id") or repair.get("status") not in {"repaired", "pending"}:
+            errors.append(f"{label}: 需要唯一 id 和 repaired/pending 状态")
+            continue
+        if repair["id"] in repair_ids:
+            errors.append(f"{label}: 修复问题 ID 重复")
+        repair_ids.add(repair["id"])
+        if repair["id"] not in repaired_text:
+            errors.append(f"{label}: 问题 ID 未出现在《已修复问题记录》工作簿中")
+        if not isinstance(repair.get("node_ids"), list) or not repair["node_ids"] or not set(repair["node_ids"]).issubset(scope):
+            errors.append(f"{label}.node_ids: 必须关联本轮设计节点")
+        if not repair.get("description"):
+            errors.append(f"{label}.description: 记录实际差异")
+        if repair.get("status") == "repaired":
+            for field in ("before_evidence", "after_evidence"):
+                _relative_file(output_root, repair.get(field), f"{label}.{field}", errors)
+        elif not repair.get("reason"):
+            errors.append(f"{label}.reason: pending 项说明证据或复验缺口")
     return errors
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="检查 UI 还原流程的阶段清单和本地证据")
+    parser = argparse.ArgumentParser(description="检查 UI 还原的逐节点、逐状态证据记录")
     parser.add_argument("--checklist", required=True, type=Path)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--stage", choices=("design", "implementation", "final"))
-    action.add_argument("--print-source-hash", action="store_true", help="只计算 final.source_files 的当前哈希，不写文件")
+    action.add_argument("--print-source-hash", action="store_true")
     args = parser.parse_args(argv)
     checklist = args.checklist.resolve()
     try:
         data = json.loads(checklist.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        parser.exit(2, f"清单读取失败：{error}\n")
+    except (OSError, json.JSONDecodeError) as exc:
+        parser.exit(2, f"清单读取失败：{exc}\n")
     if args.print_source_hash:
         errors = []
         project_root = (checklist.parent / data.get("project_root", ".")).resolve()
-        digest = source_digest(project_root, data.get("final", {}).get("source_files", []), errors)
+        digest = _source_digest(project_root, data.get("final", {}).get("source_files", []), errors)
         if errors:
             parser.exit(2, "\n".join(errors) + "\n")
         print(digest)
         return 0
     try:
         errors = validate(data, checklist.parent, args.stage)
-    except (TypeError, AttributeError, KeyError, ValueError) as error:
-        parser.exit(2, f"清单字段类型错误：{error}\n")
+    except (TypeError, AttributeError, KeyError, ValueError) as exc:
+        parser.exit(2, f"清单字段类型错误：{exc}\n")
     if errors:
         print(f"{args.stage} 门禁未通过：")
         for error in errors:
             print(f"- {error}")
         return 1
-    print(f"{args.stage} 门禁通过；清单结构和引用文件已核对。视觉结论仍须以真实逐项对照为准。")
+    counts = {"nodes": len(data["design"]["inventory"]), "targets": len(data["targets"]),
+              "states": sum(len(target["states"]) for target in data["targets"])}
+    scope = _node_scope(data["design"]["inventory"])
+    if args.stage == "final":
+        reviews = data["final"]["reviews"]
+        reviewed = sum(len(review["reviewed_node_ids"]) for review in reviews)
+        unverified = sum(len(review["unverified_node_ids"]) for review in reviews)
+        repaired = sum(item.get("status") == "repaired" for item in data["final"]["skill_repairs"])
+        pending = sum(item.get("status") == "pending" for item in data["final"]["skill_repairs"])
+        print(f"final 门禁通过：{len(scope)} 个范围节点；{counts['targets']} 个目标、{counts['states']} 个目标状态；{reviewed} 个节点状态实例已逐项核对，{unverified} 个未验收；Skill 修复记录 {repaired} 项已复验、{pending} 项待验证；遗留/待确认记录 {len(data['final']['unresolved'])} 项。该结果只确认记录完整，不证明视觉结论。")
+    else:
+        print(f"{args.stage} 门禁通过：清单记录 {counts['nodes']} 个设计节点、{counts['targets']} 个目标、{counts['states']} 个目标状态，范围节点 {len(scope)} 个。该结果只确认记录完整，不证明视觉结论。")
     return 0
 
 
