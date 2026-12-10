@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -10,6 +11,8 @@ from openpyxl.drawing.image import Image as SheetImage
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+
+from .common import safe_name
 
 
 VISIBLE_HEADERS = ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"]
@@ -45,41 +48,83 @@ def _shown(value):
 def _measured(prop, value):
     shown = _shown(value)
     if prop in LOGICAL_PIXEL_PROPERTIES and isinstance(value, (int, float)) and not isinstance(value, bool):
-        return f"{shown} logical_px"
+        return f"{shown} 逻辑像素"
     return shown
 
 
-def _description(result, finding):
+def _human_issue_subject(finding):
+    for value in (finding.get("element_path"), finding.get("element"), finding.get("name")):
+        parts = _human_path_parts(value)
+        readable = [part for part in parts
+                    if part.lower() not in {"page", "screen", "root", "首页", "页面", "页面区域"}
+                    and not part.startswith((".", "#", "["))
+                    and not re.fullmatch(r"[A-Za-z0-9_.$:-]+", part)]
+        if readable:
+            return "/".join(readable[-2:])
+    return "页面元素"
+
+
+def _issue_location(result, finding):
+    page = result.get("page_name") or result.get("page_title") or result.get("case") or "页面"
+    state = result.get("state")
+    if state and str(state).lower() not in {"default", "默认态", "默认状态"}:
+        page = f"{page}/{state}"
+    return f"{page}「{_human_issue_subject(finding)}」"
+
+
+def _description(result, finding, evidence_path=None, *, not_rechecked=False):
     issue_id = finding.get("id", "未编号")
-    element = finding.get("element_path") or finding.get("element") or finding.get("design_id") or "未定位元素"
-    prop = PROPERTY_LABELS.get(finding.get("property"), finding.get("property") or "未确认属性")
-    location = f"{result.get('case')} / {result.get('state')} / {element}"
-    expected, actual = _measured(finding.get("property"), finding.get("expected")), _measured(finding.get("property"), finding.get("actual"))
-    if finding.get("status") == "confirmed":
-        body = f"{location}的{prop}不一致：设计要求{expected}，实际为{actual}"
+    prop = finding.get("property")
+    prop_name = PROPERTY_LABELS.get(prop, "样式")
+    location = _issue_location(result, finding)
+    if not_rechecked:
+        body = f"上一轮登记的{location}{prop_name}差异本轮未能复验，需按原设计和运行条件重新确认。"
+    elif finding.get("status") != "confirmed":
+        body = f"{location}{prop_name}差异待确认。对应元素或设计依据尚未确认。"
+        if finding.get("expected") is not None or finding.get("actual") is not None:
+            expected = _measured(prop, finding.get("expected"))
+            actual = _measured(prop, finding.get("actual"))
+            body += f"设计要求{expected}，实际采集{actual}。"
+    elif prop == "text":
+        body = f"{location}文案内容与设计稿不一致。"
+    elif prop == "presence" and finding.get("actual") is False:
+        body = f"缺少设计稿要求的{location}。"
+    else:
+        expected = _measured(prop, finding.get("expected"))
+        actual = _measured(prop, finding.get("actual"))
+        body = f"{location}{prop_name}不一致：设计为{expected}，实际为{actual}"
         if finding.get("delta") is not None:
-            body += f"，差值{_measured(finding.get('property'), finding['delta'])}"
+            body += f"，相差{_measured(prop, finding['delta'])}"
+        body += "。"
+    if finding.get("_not_rechecked"):
+        evidence = finding.get("_evidence_path")
     else:
-        reason = finding.get("reason") or "元素映射或设计依据尚未确认"
-        body = f"{location}的{prop}存在待确认差异：设计值{expected}，实际采集值{actual}；{reason}"
-    evidence_path = finding.get("evidence")
-    if evidence_path:
-        body += f" · 来源截图：{evidence_path}"
-    else:
-        body += " · 来源截图：未采集"
-    return f"[{issue_id}] {body}。"
+        evidence = evidence_path or finding.get("evidence")
+    source = f"截图：{evidence}" if evidence else "截图未采集"
+    return f"[{issue_id}] {body}{source}。"
 
 
-def _device_name(result):
+def device_category(result):
     environment = result.get("context", {}).get("environment", {})
     device = environment.get("device")
-    if device and device != "unspecified":
-        return device
     platform = str(result.get("actual", {}).get("platform") or "未声明").lower()
-    return {
-        "ios": "IOS", "iphone": "IOS", "ipad": "PAD", "android": "安卓", "harmony": "鸿蒙",
-        "harmonyos": "鸿蒙", "pc": "PC", "desktop": "PC", "pad": "PAD", "tablet": "PAD",
-    }.get(platform, f"设备未声明（{platform}）")
+    candidates = [str(device or "").lower(), platform]
+    if device:
+        candidates.insert(0, str(device).upper())
+    if any(value in {"ios", "iphone", "ios phone"} or "iphone" in value for value in candidates):
+        return "IOS"
+    if any(value in {"ipad", "pad", "tablet"} or "ipad" in value for value in candidates):
+        return "PAD"
+    if any(value in {"android", "安卓"} or "android" in value or "pixel" in value for value in candidates):
+        return "安卓"
+    if any(value in {"harmony", "harmonyos", "鸿蒙"} or "harmony" in value for value in candidates):
+        return "鸿蒙"
+    if any(value in {"pc", "desktop"} for value in candidates):
+        return "PC"
+    if device and str(device).lower() != "unspecified":
+        if str(device).upper() in {"IOS", "安卓", "鸿蒙", "PAD", "PC"}:
+            return str(device).upper()
+    return "设备未声明"
 
 
 def _status(finding):
@@ -267,7 +312,7 @@ def export(result, session, design_image=None, actual_image=None, *, xlsx=False,
     (session / "suggested-mappings.json").write_text(json.dumps(result["suggested_mappings"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if xlsx:
         repairs = _repair_rows(result, previous_session, actual_image, actual_snapshot or {}, evidence_dir)
-        write_xlsx(result, session / "issues.xlsx", images)
+        write_xlsx(result, session / "issues.xlsx", images, previous_session=previous_session)
         before_page = Path(previous_session) / "actual-full-page.png" if previous_session else None
         write_repair_xlsx(result, session / "已修复问题记录.xlsx", repairs,
                           before_page_image=before_page if before_page and before_page.is_file() else None)
@@ -290,6 +335,62 @@ def _add_table_style(sheet, header_color="263746"):
             cell.border = Border(bottom=thin_gray)
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
+
+
+def _acceptance_findings(result, previous_session, evidence_dir, images):
+    findings = list(result.get("findings", []))
+    seen = {finding.get("id") for finding in findings}
+    history = {entry.get("finding", {}).get("id"): entry
+               for entry in result.get("issue_history", [])}
+    for retest in result.get("retest", []):
+        issue_id = retest.get("id")
+        if retest.get("result") == "resolved" or not issue_id or issue_id in seen:
+            continue
+        old = history.get(issue_id, {}).get("finding")
+        if not old:
+            continue
+        carried = dict(old)
+        carried["_not_rechecked"] = True
+        findings.append(carried)
+        seen.add(issue_id)
+        source = Path(previous_session) if previous_session else None
+        evidence = old.get("evidence")
+        if source and evidence:
+            source_image = source / evidence
+            if source_image.is_file():
+                destination = evidence_dir / f"{safe_name(issue_id)}-previous{source_image.suffix.lower()}"
+                shutil.copy2(source_image, destination)
+                images[issue_id] = destination
+                carried["_evidence_path"] = str(destination.relative_to(evidence_dir.parent))
+    return findings
+
+
+def _conclusion_text(result, findings):
+    coverage = result.get("coverage", {})
+    complete = (coverage.get("complete", False)
+                and coverage.get("visual_evidence_complete", True)
+                and coverage.get("device_complete", True))
+    if findings:
+        message = f"本轮登记 {len(findings)} 项未解决或待确认问题。"
+    elif complete:
+        message = f"已核对 {coverage.get('checks', 0)} 项设计属性，未发现已确认问题。"
+    else:
+        message = "未发现已确认问题，但本轮验收尚未完成。"
+    reasons = []
+    unverified = max(0, coverage.get("checks", 0) - coverage.get("verified_checks", 0)) + coverage.get("out_of_scope", 0)
+    if unverified:
+        reasons.append(f"{unverified} 项检查未验收")
+    if coverage.get("visual_evidence_complete") is False:
+        reasons.append("页面截图证据不完整")
+    if coverage.get("device_complete") is False:
+        reasons.append("目标设备信息缺失")
+    if not complete and not reasons:
+        reasons.append("验收覆盖尚未完成")
+    if reasons and not findings:
+        message += "未验收范围：" + "，".join(reasons) + "。"
+    elif reasons:
+        message += "另有" + "，".join(reasons) + "。"
+    return message
 
 
 def write_repair_xlsx(result, destination, repairs, before_page_image=None):
@@ -370,22 +471,33 @@ def write_repair_xlsx(result, destination, repairs, before_page_image=None):
     workbook.save(destination)
 
 
-def write_xlsx(result, destination, images):
+def write_xlsx(result, destination, images, previous_session=None):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "验收记录"
-    # Keep the reference repository's six visible columns. The stable ID is
-    # retained in a hidden key column and at the beginning of each description.
-    sheet.append(VISIBLE_HEADERS + ["问题ID"])
-    device = _device_name(result)
-    for row_index, finding in enumerate(result["findings"], 2):
+    sheet.append(VISIBLE_HEADERS)
+    sheet.sheet_view.showGridLines = False
+    device = device_category(result)
+    evidence_dir = Path(destination).parent / "evidence"
+    findings = _acceptance_findings(result, previous_session, evidence_dir, images)
+    for row_index, finding in enumerate(findings, 2):
         issue_id = finding["id"]
         image_path = images.get(issue_id)
-        description = _description(result, finding)
+        image_ref = finding.get("_evidence_path") or finding.get("evidence")
+        description = _description(result, finding, image_ref,
+                                   not_rechecked=finding.get("_not_rechecked", False))
         priority = finding.get("priority")
         if priority not in PRIORITIES:
             priority = "待评估"
-        row = [device, "", description, priority, _status(finding), finding.get("note", ""), issue_id]
+        row_device = device
+        if finding.get("_not_rechecked"):
+            record = next((entry for entry in result.get("issue_history", [])
+                           if entry.get("finding", {}).get("id") == issue_id), {})
+            old_context = record.get("context", {})
+            row_device = device_category({"context": old_context,
+                                         "actual": {"platform": old_context.get("platform")}})
+        row = [row_device, "", safe_cell(description), priority,
+               "待确认" if finding.get("_not_rechecked") else _status(finding), finding.get("note", "")]
         sheet.append([safe_cell(value) for value in row])
         if image_path:
             image = SheetImage(str(image_path))
@@ -396,80 +508,49 @@ def write_xlsx(result, destination, images):
             sheet.row_dimensions[row_index].height = 108
         else:
             sheet.cell(row_index, 2, "未采集")
-    _add_table_style(sheet)
+    header_fill = PatternFill("solid", fgColor="A8B5FF")
+    header_font = Font(name="Arial Unicode MS", color="FFFFFF", bold=True)
+    thin_gray = Side(style="thin", color="C9CBD4")
+    for cell in sheet[1]:
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = Border(bottom=thin_gray)
+    sheet.row_dimensions[1].height = 30
+    for row in sheet.iter_rows(min_row=2, max_row=1 + len(findings), max_col=6):
+        for cell in row:
+            cell.font = Font(name="Arial Unicode MS", size=10)
+            cell.alignment = Alignment(vertical="center", wrap_text=True,
+                                       horizontal="center" if cell.column in (1, 4, 5) else "left")
+            cell.border = Border(bottom=thin_gray)
+    for row_index in range(2, 2 + len(findings)):
+        sheet.row_dimensions[row_index].height = max(sheet.row_dimensions[row_index].height or 15, 78)
     sheet.column_dimensions["A"].width = 16
     sheet.column_dimensions["B"].width = 32
-    sheet.column_dimensions["C"].width = 54
+    sheet.column_dimensions["C"].width = 58
     sheet.column_dimensions["D"].width = 13
     sheet.column_dimensions["E"].width = 15
-    sheet.column_dimensions["F"].width = 36
-    sheet.column_dimensions["G"].hidden = True
+    sheet.column_dimensions["F"].width = 32
+    sheet.freeze_panes = "A2"
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.page_setup.orientation = "landscape"
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
     sheet.auto_filter.ref = f"A1:F{max(sheet.max_row, 1)}"
     priorities = DataValidation(type="list", formula1='"' + ",".join(PRIORITIES) + '"', allow_blank=True)
     statuses = DataValidation(type="list", formula1='"' + ",".join(STATUSES) + '"', allow_blank=True)
     sheet.add_data_validation(priorities)
     sheet.add_data_validation(statuses)
-    if sheet.max_row >= 2:
-        priorities.add(f"D2:D{sheet.max_row}")
-        statuses.add(f"E2:E{sheet.max_row}")
-
-    detail = workbook.create_sheet("问题详情")
-    detail.append(["问题ID", "问题类别", "影响页面/状态", "本条证据页面/状态", "设计依据", "预期", "实际", "差异/测量", "修复建议", "证据图"])
-    for finding in result["findings"]:
-        basis = " · ".join(value for value in (
-            f"节点 {finding.get('design_id')}" if finding.get("design_id") else "",
-            finding.get("element_path"), finding.get("figma_url"),
-        ) if value)
-        recommendation = finding.get("recommendation", "")
-        if finding.get("source_hint"):
-            recommendation = f"已核实源码位置：{finding['source_hint']}；{recommendation}"
-        detail.append([safe_cell(value) for value in (
-            finding.get("id"), PROPERTY_LABELS.get(finding.get("property"), finding.get("property")),
-            f"{result.get('case')} / {result.get('state')}", f"{result.get('case')} / {result.get('state')} · {device}",
-            basis, finding.get("expected"), finding.get("actual"), finding.get("delta"), recommendation, finding.get("evidence"),
-        )])
-    _add_table_style(detail)
-    for column, width in {"A": 24, "B": 20, "C": 28, "D": 32, "E": 42, "F": 24, "G": 24, "H": 20, "I": 48, "J": 34}.items():
-        detail.column_dimensions[column].width = width
-
-    coverage = workbook.create_sheet("覆盖汇总")
-    coverage.append(["设备", "页面/状态", "设计版本", "设计元素", "检查项", "已核实", "通过", "差异", "未验收", "截图证据", "设备信息", "验收范围"])
-    cov = result.get("coverage", {})
-    coverage.append([safe_cell(value) for value in (
-        device, f"{result.get('case')} / {result.get('state')}", result.get("design", {}).get("version"),
-        cov.get("elements", 0), cov.get("checks", 0), cov.get("verified_checks", 0), cov.get("pass", 0),
-        cov.get("fail", 0), cov.get("unknown", 0) + cov.get("out_of_scope", 0),
-        "完整" if cov.get("visual_evidence_complete", True) else "缺失",
-        "已声明" if cov.get("device_complete", True) else "未声明",
-        ("已完整核对，存在差异" if cov.get("fail") else "已完整核对，无差异") if cov.get("complete") else "有未验收范围",
-    )])
-    coverage.append(["说明", safe_cell("通过和未验收范围按检查项统计；截图或设备信息缺失时不能给出完整验收结论；检查项覆盖不等于整页还原度。"), *([""] * 10)])
-    _add_table_style(coverage)
-    coverage.column_dimensions["A"].width = 20
-    coverage.column_dimensions["B"].width = 32
-    for column in range(3, 13):
-        coverage.column_dimensions[get_column_letter(column)].width = 18
-
-    retest = workbook.create_sheet("遗留问题复验")
-    retest.append(["问题ID", "对应元素", "属性", "复验结果"])
-    for item in result.get("retest", []):
-        if item.get("result") == "resolved":
-            continue
-        retest.append([safe_cell(item.get(key)) for key in ("id", "element", "property", "result")])
-    _add_table_style(retest)
-    for column in range(1, 5):
-        retest.column_dimensions[get_column_letter(column)].width = 28
-
-    info = workbook.create_sheet("验收信息")
-    info.append(["项目", "内容"])
-    for key, value in [
-        ("用例", result.get("case")), ("状态", result.get("state")),
-        ("设计版本", result.get("design", {}).get("version")),
-        ("单位", "logical_px；映射按项目确认，不把截图像素直接当作代码单位"),
-        ("警告", result.get("warnings", [])), ("运行条件", result.get("context", {})),
-    ]:
-        info.append([safe_cell(key), safe_cell(value)])
-    _add_table_style(info)
-    info.column_dimensions["A"].width = 24
-    info.column_dimensions["B"].width = 100
+    if findings:
+        priorities.add(f"D2:D{len(findings) + 1}")
+        statuses.add(f"E2:E{len(findings) + 1}")
+    conclusion_row = len(findings) + 3
+    sheet.cell(conclusion_row, 1, "验收结论")
+    sheet.cell(conclusion_row, 3, safe_cell(_conclusion_text(result, findings)))
+    for cell in (sheet.cell(conclusion_row, 1), sheet.cell(conclusion_row, 3)):
+        cell.font = Font(name="Arial Unicode MS", size=10, bold=cell.column == 1, color="263746")
+        cell.fill = PatternFill("solid", fgColor="F0F2FA")
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+    sheet.row_dimensions[conclusion_row].height = 32
+    sheet.auto_filter.ref = f"A1:F{len(findings) + 1}"
     workbook.save(destination)

@@ -15,7 +15,7 @@ from ui_acceptance.collect import collect_native, collect_web, load_snapshot
 from ui_acceptance.common import ReviewError, read_json, safe_name, validate_case, write_json
 from ui_acceptance.engine import compare
 from ui_acceptance.figma import collect_figma
-from ui_acceptance.report import export
+from ui_acceptance.report import device_category, export
 
 
 def normalize_image(source, snapshot, destination):
@@ -76,7 +76,7 @@ def run_check(args):
     missing_images = [label for label, image in (("设计", design_image), ("运行", actual_image)) if image is None]
     result["coverage"]["visual_evidence_complete"] = not missing_images
     environment = actual.get("environment", {})
-    device_complete = actual.get("platform") != "web" or bool(environment.get("device") and environment.get("device") != "unspecified")
+    device_complete = device_category({"actual": actual, "context": {"environment": environment}}) != "设备未声明"
     result["coverage"]["device_complete"] = device_complete
     if missing_images:
         result["coverage"]["complete"] = False

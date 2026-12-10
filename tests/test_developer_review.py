@@ -18,7 +18,7 @@ from ui_acceptance.common import ReviewError, validate_snapshot
 from ui_acceptance.collect import collect_native, parse_native_tree
 from ui_acceptance.engine import compare
 from ui_acceptance.figma import collect_figma, flatten_frame, parse_figma_url
-from ui_acceptance.report import export
+from ui_acceptance.report import device_category, export
 
 def snapshots():
     design = {"schema_version":1,"coordinate_unit":"logical_px","version":"v1",
@@ -313,6 +313,14 @@ class InstallationTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_device_category_does_not_guess_web_target_from_viewport(self):
+        self.assertEqual(device_category({"actual": {"platform": "web", "viewport": {"width": 360}},
+                                          "context": {"environment": {"device": "unspecified"}}}),
+                         "设备未声明")
+        self.assertEqual(device_category({"actual": {"platform": "web"},
+                                          "context": {"environment": {"device": "iPhone 16"}}}), "IOS")
+        self.assertEqual(device_category({"actual": {"platform": "android"}, "context": {}}), "安卓")
+
     def test_full_page_image_normalizes_width_and_preserves_long_page_height(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -354,8 +362,77 @@ class ReportTests(unittest.TestCase):
                 self.assertLess(evidence_image.height, 640)
             self.assertFalse(list(output.rglob("*.html")))
             workbook = load_workbook(output / "issues.xlsx")
+            self.assertEqual(workbook.sheetnames, ["验收记录"])
             self.assertEqual([workbook["验收记录"].cell(1, col).value for col in range(1, 7)],
                              ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"])
+
+    def test_empty_acceptance_table_shows_clear_completion_status(self):
+        case, design, actual = snapshots()
+        result = compare(case, design, actual)
+        result["page_name"] = "课程详情页"
+        with tempfile.TemporaryDirectory() as folder:
+            session = Path(folder) / "session"
+            export(result, session, xlsx=True)
+            workbook = load_workbook(session / "issues.xlsx")
+            sheet = workbook["验收记录"]
+            self.assertEqual(workbook.sheetnames, ["验收记录"])
+            self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
+                             ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"])
+            self.assertEqual(sheet["A3"].value, "验收结论")
+            self.assertIn("已核对 6 项设计属性，未发现已确认问题", sheet["C3"].value)
+            self.assertEqual(sheet.max_column, 6)
+
+    def test_empty_acceptance_table_reports_unverified_scope_without_fake_issue(self):
+        case, design, actual = snapshots()
+        result = compare(case, design, actual)
+        result["coverage"].update(complete=False, verified_checks=4, unknown=2,
+                                  visual_evidence_complete=False, device_complete=False)
+        with tempfile.TemporaryDirectory() as folder:
+            session = Path(folder) / "session"
+            export(result, session, xlsx=True)
+            sheet = load_workbook(session / "issues.xlsx")["验收记录"]
+            self.assertEqual(sheet.max_row, 3)
+            self.assertIsNone(sheet["A2"].value)
+            self.assertEqual(sheet["A3"].value, "验收结论")
+            self.assertIn("2 项检查未验收", sheet["C3"].value)
+            self.assertIn("页面截图证据不完整", sheet["C3"].value)
+            self.assertIn("目标设备信息缺失", sheet["C3"].value)
+
+    def test_unrechecked_previous_issue_is_carried_into_main_acceptance_sheet(self):
+        case, design, actual = snapshots()
+        actual["elements"][0]["bbox"]["x"] += 8
+        previous = compare(case, design, actual)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            before_session = root / "before"
+            before_evidence = before_session / "evidence"
+            before_evidence.mkdir(parents=True)
+            issue_id = previous["findings"][0]["id"]
+            previous["findings"][0]["element_path"] = "首页 / 答题情况 / 鱼图"
+            previous["findings"][0]["evidence"] = f"evidence/{issue_id}.png"
+            for entry in previous["issue_history"]:
+                if entry.get("finding", {}).get("id") == issue_id:
+                    entry["finding"]["element_path"] = "首页 / 答题情况 / 鱼图"
+                    entry["finding"]["evidence"] = f"evidence/{issue_id}.png"
+            Image.new("RGB", (180, 90), "blue").save(before_evidence / f"{issue_id}.png")
+            missing = copy.deepcopy(actual)
+            missing["elements"] = []
+            result = compare(case, design, missing, previous)
+            self.assertEqual(result["retest"][0]["result"], "not_rechecked")
+            after_image = root / "actual.png"
+            Image.new("RGB", (360, 640), "white").save(after_image)
+            output = root / "after"
+            export(result, output, after_image, after_image, xlsx=True,
+                   previous_session=before_session, actual_snapshot=missing)
+            workbook = load_workbook(output / "issues.xlsx")
+            sheet = workbook["验收记录"]
+            self.assertEqual(workbook.sheetnames, ["验收记录"])
+            self.assertEqual(sheet["E2"].value, "待确认")
+            self.assertIn("上一轮登记", sheet["C2"].value)
+            self.assertIn("本轮未能复验", sheet["C2"].value)
+            self.assertIn("答题情况/鱼图", sheet["C2"].value)
+            self.assertEqual(len(sheet._images), 1)
+            self.assertTrue((output / "evidence" / f"{issue_id}-previous.png").is_file())
 
     def test_missing_screenshot_is_marked_unverified(self):
         case, design, actual = snapshots()
@@ -377,7 +454,7 @@ class ReportTests(unittest.TestCase):
             self.assertFalse(result["coverage"]["device_complete"])
             sheet = load_workbook(output / "issues.xlsx")["验收记录"]
             self.assertEqual(sheet["B2"].value, "未采集")
-            self.assertIn("来源截图：未采集", sheet["C2"].value)
+            self.assertIn("截图未采集", sheet["C2"].value)
 
     def test_optional_excel_preserves_evidence_and_does_not_execute_formulas(self):
         case,d,a=snapshots()
@@ -394,15 +471,18 @@ class ReportTests(unittest.TestCase):
             sheet=workbook["验收记录"]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
                              ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"])
+            self.assertEqual(workbook.sheetnames, ["验收记录"])
+            self.assertEqual(sheet.max_column, 6)
             self.assertNotEqual(sheet["F2"].data_type,"f")
             self.assertTrue(sheet["F2"].value.startswith("'="))
             self.assertTrue(sheet["C2"].value.startswith("[UI-"))
-            self.assertIn("· 来源截图：evidence/", sheet["C2"].value)
-            self.assertIn("8 logical_px", sheet["C2"].value)
+            self.assertIn("截图：evidence/", sheet["C2"].value)
+            self.assertIn("8 逻辑像素", sheet["C2"].value)
             self.assertEqual(sheet["D2"].value, "待评估")
             self.assertEqual(sheet["E2"].value, "待修复")
             self.assertEqual(len(sheet._images),1)
-            self.assertNotIn("已修复问题记录", workbook.sheetnames)
+            self.assertEqual(sheet.cell(4, 1).value, "验收结论")
+            self.assertIn("登记 1 项", sheet.cell(4, 3).value)
             repair_workbook = load_workbook(p/"已修复问题记录.xlsx")
             repair_sheet = repair_workbook["已修复问题记录"]
             self.assertEqual([repair_sheet.cell(1, col).value for col in range(1, 7)],
@@ -412,9 +492,7 @@ class ReportTests(unittest.TestCase):
                              "=COUNTA('已修复问题记录'!A2:A1048576)")
             self.assertEqual(repair_workbook["修复统计"]["B3"].value,
                              '=COUNTIF(\'已修复问题记录\'!E2:E1048576,"已修复")')
-            self.assertEqual([workbook["问题详情"].cell(1, col).value for col in range(1, 11)],
-                             ["问题ID", "问题类别", "影响页面/状态", "本条证据页面/状态", "设计依据", "预期",
-                              "实际", "差异/测量", "修复建议", "证据图"])
+            self.assertEqual(workbook.sheetnames, ["验收记录"])
 
     def test_resolved_retest_exports_local_before_after_repair_record(self):
         case, design, actual = snapshots()
@@ -442,8 +520,8 @@ class ReportTests(unittest.TestCase):
             export(result, root / "after", after_path, after_path, xlsx=True,
                    previous_session=before_session, actual_snapshot=actual)
             acceptance = load_workbook(root / "after" / "issues.xlsx")
-            self.assertNotIn("已修复问题记录", acceptance.sheetnames)
-            self.assertEqual(acceptance["遗留问题复验"].max_row, 1)
+            self.assertEqual(acceptance.sheetnames, ["验收记录"])
+            self.assertIn("未发现已确认问题", acceptance["验收记录"]["C3"].value)
             workbook = load_workbook(root / "after" / "已修复问题记录.xlsx")
             sheet = workbook["已修复问题记录"]
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
