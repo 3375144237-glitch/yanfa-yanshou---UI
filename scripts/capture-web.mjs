@@ -105,6 +105,8 @@ try {
   await page.screenshot({path:path.join(config.output,'actual-source.png'),fullPage,animations:'disabled'});
   const after = await capture();
   if (JSON.stringify(before)!==JSON.stringify(after)) throw new Error('PAGE_NOT_READY');
+  // Keep a separate whole-document baseline even when property checks use a viewport screenshot.
+  await page.screenshot({path:path.join(config.output,'actual-full-page-source.png'),fullPage:true,animations:'disabled'});
   before.environment={device:config.device??'unspecified',browser:browser.version(),dpr:config.dpr??1,locale:config.locale??'zh-CN',
     timezone:config.timezone??'Asia/Shanghai',color_scheme:config.color_scheme??'light',
     viewport:config.viewport,full_page:fullPage,

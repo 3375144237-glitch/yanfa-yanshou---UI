@@ -56,6 +56,7 @@ try:
     shifted_dir=destination/"shifted";shifted_dir.mkdir()
     runtime=dict(base,url=f"http://127.0.0.1:{server.server_port}/app")
     actual,actual_raw=collect_web(runtime,mappings,shifted_dir,ROOT)
+    assert (shifted_dir/"actual-full-page-source.png").is_file(),"The whole-page baseline screenshot was not captured"
     result=compare(case,design,actual)
     assert result["findings"],"The injected 8px offset was missed"
     assert all(f["delta"]==8 and f["property"]=="x" for f in result["findings"]),result["findings"]

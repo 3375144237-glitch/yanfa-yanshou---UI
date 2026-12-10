@@ -1,5 +1,6 @@
 {
   "id": "course-detail-native",
+  "page_name": "课程详情页",
   "state": "default",
   "design": {
     "url": "https://www.figma.com/design/REPLACE_WITH_FILE?node-id=1-23",

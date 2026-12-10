@@ -174,7 +174,8 @@ def compare(case, design, actual, previous=None):
         warnings.append("复验条件或设计基准变化：旧问题均保留为未复验")
     if not environment_known:
         warnings.append("运行环境信息不足：不能可靠自动关闭上一轮问题")
-    return {"schema_version": 2, "case": case["id"], "state": case["state"], "context": context,
+    return {"schema_version": 2, "case": case["id"], "page_name": case.get("page_name") or case.get("page_title") or "首页",
+            "state": case["state"], "context": context,
             "design": {"version": design.get("version"), "viewport": design["viewport"]},
             "actual": {"platform": actual.get("platform"), "viewport": actual["viewport"]},
             "coverage": {"elements": len(design["elements"]), "checks": len(active_checks), "out_of_scope": len(checks)-len(active_checks), "verified_checks": verified,

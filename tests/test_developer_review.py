@@ -13,7 +13,7 @@ from PIL import Image, ImageDraw
 from openpyxl import load_workbook
 
 from scripts.install_ui_skill import install
-from scripts.yanfa_review import main as review_cli
+from scripts.yanfa_review import main as review_cli, normalize_full_page_image
 from ui_acceptance.common import ReviewError, validate_snapshot
 from ui_acceptance.collect import collect_native, parse_native_tree
 from ui_acceptance.engine import compare
@@ -313,6 +313,17 @@ class InstallationTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_full_page_image_normalizes_width_and_preserves_long_page_height(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.png"
+            destination = root / "normalized.png"
+            Image.new("RGB", (720, 1920), "white").save(source)
+            output = normalize_full_page_image(source, {"viewport": {"width": 360, "height": 640}}, destination)
+            self.assertEqual(output, destination)
+            with Image.open(destination) as image:
+                self.assertEqual(image.size, (360, 960))
+
     def test_check_cli_outputs_json_excel_and_local_evidence_by_default(self):
         case, design, actual = snapshots()
         actual["elements"][0]["bbox"]["x"] += 8
@@ -416,9 +427,14 @@ class ReportTests(unittest.TestCase):
             before = Image.new("RGB", (360, 640), "white")
             ImageDraw.Draw(before).rectangle((24, 100, 352, 280), fill="blue")
             before.save(before_session / "actual.png")
+            before.resize((720, 1280)).save(before_session / "actual-full-page.png")
             actual["elements"][0]["bbox"]["x"] -= 8
             result = compare(case, design, actual, previous)
             self.assertEqual(result["retest"][0]["result"], "resolved")
+            result["page_name"] = "首页"
+            old_finding = result["issue_history"][0]["finding"]
+            old_finding["element_path"] = "答题情况 / 环形图 / .donut"
+            old_finding["source_hint"] = "css/style.css .donut"
             after = Image.new("RGB", (360, 640), "white")
             ImageDraw.Draw(after).rectangle((16, 100, 344, 280), fill="blue")
             after_path = root / "actual.png"
@@ -433,12 +449,35 @@ class ReportTests(unittest.TestCase):
             self.assertEqual([sheet.cell(1, col).value for col in range(1, 7)],
                              ["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
             self.assertEqual(sheet["E2"].value, "已修复")
-            self.assertIn("card", sheet["A2"].value)
-            self.assertIn("[UI-", sheet["D2"].value)
+            self.assertEqual(sheet["A2"].value, "首页-答题情况")
+            self.assertEqual(sheet["D2"].font.name, "Arial Unicode MS")
+            self.assertEqual(sheet["B2"].value, "修复前局部图")
+            self.assertEqual(sheet["C2"].value, "修复后局部图")
+            self.assertIn("问题编号：UI-", sheet["D2"].value)
+            self.assertIn("答题情况中的环形图", sheet["D2"].value)
+            self.assertNotIn(".donut", sheet["D2"].value)
+            self.assertNotIn("css/style.css", sheet["D2"].value)
+            self.assertIn("设计要求：", sheet["D2"].value)
+            self.assertIn("修复前：", sheet["D2"].value)
+            self.assertIn("修复后：", sheet["D2"].value)
             self.assertEqual(len(sheet._images), 2)
-            self.assertIn("同条件复验通过", sheet["D2"].value)
+            self.assertTrue(all(image.anchor.ext.cx / 9525 <= 180 for image in sheet._images))
+            self.assertEqual(sheet["A1"].fill.fgColor.rgb[-6:], "4E4B86")
+            anchors = {(image.anchor._from.col, image.anchor._from.row) for image in sheet._images}
+            self.assertEqual(anchors, {(1, 1), (2, 1)})
+            self.assertIn("相同页面状态和运行条件下复验通过", sheet["D2"].value)
+            full_page = workbook["修复前完整页面"]
+            self.assertEqual(full_page["B2"].value, "首页")
+            self.assertEqual(full_page["A1"].font.name, "Arial Unicode MS")
+            self.assertEqual(len(full_page._images), 1)
+            self.assertEqual(full_page._images[0].anchor._from.row, 4)
+            self.assertEqual(full_page._images[0].height / full_page._images[0].width, 1280 / 720)
+            self.assertEqual(full_page.page_setup.fitToHeight, 1)
+            self.assertTrue(sheet.sheet_properties.pageSetUpPr.fitToPage)
+            self.assertEqual(sheet.page_setup.orientation, "landscape")
+            self.assertEqual(sheet.page_setup.fitToWidth, 1)
             self.assertEqual(workbook["修复统计"]["B4"].value, 1)
-            self.assertIsNone(sheet["F2"].value)
+            self.assertIn("研发代码定位", sheet["F2"].value)
 
     def test_missing_before_evidence_stays_pending_and_out_of_repaired_count(self):
         case, design, actual = snapshots()
@@ -458,6 +497,9 @@ class ReportTests(unittest.TestCase):
             sheet = workbook["已修复问题记录"]
             self.assertEqual(sheet["E2"].value, "待验证")
             self.assertIn("缺少修复前局部截图证据", sheet["F2"].value)
+            self.assertIn("缺少修复前完整页面截图", sheet["F2"].value)
+            self.assertEqual(sheet["B2"].value, "缺少局部截图证据")
+            self.assertEqual(workbook["修复前完整页面"]["A4"].value, "缺少修复前完整页面截图证据")
             self.assertEqual(workbook["修复统计"]["B2"].value,
                              "=COUNTA('已修复问题记录'!A2:A1048576)")
             self.assertEqual(workbook["修复统计"]["B3"].value,

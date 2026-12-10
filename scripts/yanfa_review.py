@@ -30,6 +30,17 @@ def normalize_image(source, snapshot, destination):
     return destination
 
 
+def normalize_full_page_image(source, snapshot, destination):
+    """Normalize full-page width to logical coordinates while preserving page height."""
+    if not source:
+        return None
+    with Image.open(source) as image:
+        width = round(snapshot["viewport"]["width"])
+        height = round(image.height * width / image.width)
+        image.convert("RGB").resize((width, height), Image.Resampling.LANCZOS).save(destination)
+    return destination
+
+
 def run_check(args):
     config_path = Path(args.config).resolve()
     base = config_path.parent
@@ -46,14 +57,18 @@ def run_check(args):
     kind = actual_cfg.get("type")
     if kind == "snapshot":
         actual, actual_source = load_snapshot(actual_cfg, base)
+        actual_full_page_source = (base / actual_cfg["full_page_image"]).resolve() if actual_cfg.get("full_page_image") else None
     elif kind == "web":
         actual, actual_source = collect_web(actual_cfg, case.get("mappings", {}), session, base)
+        actual_full_page_source = session / "actual-full-page-source.png"
     elif kind == "native":
         actual, actual_source = collect_native(actual_cfg, case.get("mappings", {}), session)
+        actual_full_page_source = None
     else:
         raise ReviewError("actual.type 需要 web、native 或 snapshot")
     design_image = normalize_image(design_source, design, session / "design.png")
     actual_image = normalize_image(actual_source, actual, session / "actual.png")
+    normalize_full_page_image(actual_full_page_source, actual, session / "actual-full-page.png")
     write_json(session / "design.snapshot.json", design)
     write_json(session / "actual.snapshot.json", actual)
     previous = read_json(args.previous) if args.previous else None

@@ -88,6 +88,9 @@ def validate_case(case):
         raise ReviewError("actual.type 需要 web、native 或 snapshot")
     if not isinstance(case.get("mappings", {}), dict):
         raise ReviewError("mappings 必须为对象")
+    for field in ("page_name", "page_title"):
+        if field in case and (not isinstance(case[field], str) or not case[field].strip()):
+            raise ReviewError(f"{field} 必须是非空字符串")
     supported = {"x", "y", "width", "height", "font_family", "font_size", "font_weight", "line_height", "letter_spacing", "color", "background_color", "border_radius", "border_width", "padding_top", "padding_right", "padding_bottom", "padding_left", "gap", "text"}
     for rule in case.get("mappings", {}).values():
         if not isinstance(rule, dict) or not isinstance(rule.get("confirmed", False), bool):

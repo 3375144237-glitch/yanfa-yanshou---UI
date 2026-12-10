@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from PIL import Image, ImageDraw
@@ -88,6 +89,75 @@ def _status(finding):
     return "待修复" if finding.get("status") == "confirmed" else "待确认"
 
 
+def _page_name(result):
+    return result.get("page_name") or result.get("page_title") or "首页"
+
+
+def _human_path_parts(value):
+    if not isinstance(value, str):
+        return []
+    return [part.strip() for part in re.split(r"[/／>›]+", value) if part.strip()]
+
+
+def _human_repair_subject(finding):
+    parts = _human_path_parts(finding.get("element_path") or finding.get("element"))
+    readable = [part for part in parts
+                if part not in {"首页", "页面", "页面区域"}
+                and not part.startswith((".", "#"))
+                and not re.fullmatch(r"[A-Za-z0-9_.$:-]+", part)]
+    if not readable:
+        return "页面区域", "页面区域"
+    module = readable[0]
+    if module == "通用卡片":
+        module = readable[1] if len(readable) > 1 else "卡片内容"
+    details = readable[:2]
+    subject = "中的".join(details)
+    return module, subject
+
+
+def _human_repair_value(prop, value):
+    if value is None:
+        return "未读取"
+    if prop in LOGICAL_PIXEL_PROPERTIES and isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{text(value)} 像素"
+    return text(value)
+
+
+def _repair_description(issue_id, finding, check, retest_result):
+    prop = finding.get("property")
+    prop_name = PROPERTY_LABELS.get(prop, "显示内容")
+    _, subject = _human_repair_subject(finding)
+    expected = _human_repair_value(prop, check.get("expected"))
+    before = _human_repair_value(prop, finding.get("actual"))
+    after = _human_repair_value(prop, check.get("actual"))
+    if retest_result == "resolved":
+        return (f"{subject}：{prop_name}与设计稿不一致。设计要求：{expected}；修复前：{before}；"
+                f"修复后：{after}。已在相同页面状态和运行条件下复验通过。问题编号：{issue_id}。")
+    return (f"{subject}：{prop_name}需要复验。设计要求：{expected}；修复前：{before}；"
+            f"当前采集：{after}。本轮未能确认修复结果。问题编号：{issue_id}。")
+
+
+def _add_picture(sheet, path, cell_ref, max_width, max_height=None):
+    """Embed a verified local PNG at a visible size and return pixel dimensions."""
+    if not path or not Path(path).is_file():
+        return None
+    try:
+        with Image.open(path) as source:
+            source.verify()
+        with Image.open(path) as source:
+            width, height = source.size
+            if width <= 0 or height <= 0:
+                return None
+    except (OSError, ValueError):
+        return None
+    scale = min(max_width / width, max_height / height if max_height else 1, 1)
+    image = SheetImage(str(path))
+    image.width = max(1, round(width * scale))
+    image.height = max(1, round(height * scale))
+    sheet.add_image(image, cell_ref)
+    return image.width, image.height
+
+
 def evidence(design_image, actual_image, finding, destination):
     """Save only the affected design/runtime region as a paired evidence crop."""
     if not design_image or not actual_image:
@@ -167,19 +237,18 @@ def _repair_rows(result, previous_session, actual_image, actual_snapshot, eviden
         if after_path is None:
             note_parts.append("缺少修复后局部截图证据")
         if before_path is None or after_path is None:
-            description = f"[{issue_id}] 同条件复验状态为已解决，但前后局部截图不完整；缺少的证据需补采。"
-        else:
-            expected = _measured(old.get("property"), check.get("expected"))
-            before = _measured(old.get("property"), old.get("actual"))
-            after = _measured(old.get("property"), check.get("actual"))
-            prop = PROPERTY_LABELS.get(old.get("property"), old.get("property") or "未确认属性")
-            source = old.get("source_hint") or "源码位置未登记"
-            description = (f"[{issue_id}] {old.get('element_path') or old.get('element') or retest.get('element')}的{prop}："
-                           f"设计要求{expected}，修复前{before}，修复后{after}；源码位置：{source}；同条件复验通过。")
-        element = old.get("element_path") or old.get("element") or retest.get("element") or "未定位元素"
-        position = " / ".join(value for value in (result.get("case"), result.get("state"), _device_name(result), element) if value)
+            note_parts.append("前后局部图片未完整生成")
+        old_full_page_image = previous_session / "actual-full-page.png"
+        if not old_full_page_image.is_file():
+            note_parts.append("缺少修复前完整页面截图")
+        verified = retest.get("result") == "resolved" and not note_parts
+        description = _repair_description(issue_id, old, check, "resolved" if verified else "pending")
+        module, _ = _human_repair_subject(old)
+        position = f"{_page_name(result)}-{module}"
+        if old.get("source_hint"):
+            note_parts.append(f"研发代码定位：{old['source_hint']}")
         rows.append({"id": issue_id, "position": position, "before": before_path, "after": after_path,
-                     "description": description, "status": "已修复" if not note_parts else "待验证",
+                     "description": description, "status": "已修复" if verified else "待验证",
                      "note": "；".join(note_parts)})
     return rows
 
@@ -199,12 +268,14 @@ def export(result, session, design_image=None, actual_image=None, *, xlsx=False,
     if xlsx:
         repairs = _repair_rows(result, previous_session, actual_image, actual_snapshot or {}, evidence_dir)
         write_xlsx(result, session / "issues.xlsx", images)
-        write_repair_xlsx(result, session / "已修复问题记录.xlsx", repairs)
+        before_page = Path(previous_session) / "actual-full-page.png" if previous_session else None
+        write_repair_xlsx(result, session / "已修复问题记录.xlsx", repairs,
+                          before_page_image=before_page if before_page and before_page.is_file() else None)
 
 
 def _add_table_style(sheet, header_color="263746"):
     header_fill = PatternFill("solid", fgColor=header_color)
-    header_font = Font(color="FFFFFF", bold=True)
+    header_font = Font(name="Arial Unicode MS", color="FFFFFF", bold=True)
     thin_gray = Side(style="thin", color="D5DCE2")
     for cell in sheet[1]:
         cell.fill = header_fill
@@ -214,13 +285,14 @@ def _add_table_style(sheet, header_color="263746"):
     sheet.row_dimensions[1].height = 30
     for row in sheet.iter_rows(min_row=2):
         for cell in row:
+            cell.font = Font(name="Arial Unicode MS", size=10)
             cell.alignment = Alignment(vertical="center", wrap_text=True)
             cell.border = Border(bottom=thin_gray)
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
 
 
-def write_repair_xlsx(result, destination, repairs):
+def write_repair_xlsx(result, destination, repairs, before_page_image=None):
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "已修复问题记录"
@@ -234,22 +306,53 @@ def write_repair_xlsx(result, destination, repairs):
         seen.add(issue_id)
         unique_repairs.append(repair)
     for row_index, repair in enumerate(unique_repairs, 2):
-        sheet.append([safe_cell(repair.get("position")), "", "", safe_cell(repair.get("description")),
+        sheet.append([safe_cell(repair.get("position")), "修复前局部图", "修复后局部图", safe_cell(repair.get("description")),
                       safe_cell(repair.get("status") or "待验证"), safe_cell(repair.get("note", ""))])
         for column, key in ((2, "before"), (3, "after")):
             path = repair.get(key)
-            if path and Path(path).is_file():
-                image = SheetImage(str(path))
-                scale = min(240 / image.width, 120 / image.height, 1)
-                image.width = max(1, int(image.width * scale))
-                image.height = max(1, int(image.height * scale))
-                sheet.add_image(image, f"{get_column_letter(column)}{row_index}")
-            else:
+            dimensions = _add_picture(sheet, path, f"{get_column_letter(column)}{row_index}", 180, 130)
+            if dimensions:
+                sheet.row_dimensions[row_index].height = max(sheet.row_dimensions[row_index].height or 15,
+                                                             round(dimensions[1] * 0.75 + 12))
+            elif not path:
                 sheet.cell(row_index, column, "缺少局部截图证据")
-        sheet.row_dimensions[row_index].height = 92
-    _add_table_style(sheet, header_color="B6B6FF")
-    for column, width in {"A": 34, "B": 36, "C": 36, "D": 74, "E": 16, "F": 38}.items():
+            else:
+                sheet.cell(row_index, column, "局部截图文件无法读取")
+        sheet.row_dimensions[row_index].height = max(sheet.row_dimensions[row_index].height or 15, 92)
+    _add_table_style(sheet, header_color="4E4B86")
+    for column, width in {"A": 28, "B": 30, "C": 30, "D": 58, "E": 15, "F": 32}.items():
         sheet.column_dimensions[column].width = width
+    sheet.sheet_properties.pageSetUpPr.fitToPage = True
+    sheet.page_setup.orientation = "landscape"
+    sheet.page_setup.fitToWidth = 1
+    sheet.page_setup.fitToHeight = 0
+    sheet.print_title_rows = "1:1"
+    sheet.print_area = f"A1:F{max(sheet.max_row, 1)}"
+
+    full_page = workbook.create_sheet("修复前完整页面", 1)
+    full_page.sheet_view.showGridLines = False
+    full_page.sheet_view.zoomScale = 75
+    full_page["A1"] = "修复前完整页面"
+    full_page["A1"].font = Font(name="Arial Unicode MS", bold=True, size=16, color="263746")
+    full_page["A2"] = "页面"
+    full_page["B2"] = safe_cell(_page_name(result))
+    full_page["A3"] = "状态"
+    full_page["B3"] = safe_cell(result.get("state") or "未注明")
+    full_page.column_dimensions["A"].width = 16
+    full_page.column_dimensions["B"].width = 32
+    full_page.sheet_properties.pageSetUpPr.fitToPage = True
+    full_page.page_setup.fitToWidth = 1
+    full_page.page_setup.fitToHeight = 1
+    if before_page_image and Path(before_page_image).is_file():
+        dimensions = _add_picture(full_page, before_page_image, "A5", 900)
+        if dimensions:
+            full_page["A4"] = "修复前页面截图"
+            full_page["A4"].font = Font(name="Arial Unicode MS", bold=True, size=10)
+    else:
+        full_page["A4"] = "缺少修复前完整页面截图证据"
+        full_page["A4"].font = Font(name="Arial Unicode MS", color="C00000", bold=True, size=10)
+    for cell_ref in ("A2", "B2", "A3", "B3"):
+        full_page[cell_ref].font = Font(name="Arial Unicode MS", size=10, bold=cell_ref.startswith("A"))
 
     summary = workbook.create_sheet("修复统计")
     summary.append(["统计项", "数量/说明"])
