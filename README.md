@@ -10,7 +10,7 @@
 python3 scripts/install_ui_skill.py --project "/研发仓库的绝对路径"
 ```
 
-命令把实现 Skill、验收 Skill、schema v2 清单模板和门禁脚本装到研发仓库的 `.agents/skills/`，并在 Codex 当前读取的根规则文件（`AGENTS.md` 或非空的 `AGENTS.override.md`）加入必读入口，保留区块外原有规则。更新本仓库后，在已有项目运行 `python3 scripts/install_ui_skill.py --project <研发仓库路径> --upgrade`；被替换的项目副本按内容哈希保存在同目录 `.previous-<hash>` 备份中。安装后的项目需把这些通用规则纳入版本管理。
+命令把实现 Skill、验收 Skill、schema v2 清单模板、门禁脚本和《问题与报错日志.md》装到研发仓库；只在项目缺少问题日志时初始化，升级时保留已有项目记录。Skill 文件与项目根规则的受管区块安装到对应位置，保留区块外原有规则。更新本仓库后，在已有项目运行 `python3 scripts/install_ui_skill.py --project <研发仓库路径> --upgrade`；被替换的项目副本按内容哈希保存在同目录 `.previous-<hash>` 备份中。安装后的项目需把这些通用规则纳入版本管理。
 
 安装只让规则在目标研发仓库可用。页面实现、修复和验收的开始时机服从当前任务；若要量化某次修复效果，在相关改动开始前留存可运行页面的代码版本或构建标识。
 

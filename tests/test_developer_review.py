@@ -266,6 +266,19 @@ class InstallationTests(unittest.TestCase):
             install(project)
             self.assertEqual(override.read_bytes(), installed)
 
+    def test_install_seeds_issue_log_and_preserves_project_copy_on_upgrade(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder)
+            (project / ".git").mkdir()
+            source_log = Path(__file__).resolve().parents[1] / "问题与报错日志.md"
+            issue_log = project / "问题与报错日志.md"
+            install(project)
+            self.assertEqual(issue_log.read_bytes(), source_log.read_bytes())
+            project_notes = "项目本地问题记录\n".encode()
+            issue_log.write_bytes(project_notes)
+            install(project, upgrade=True)
+            self.assertEqual(issue_log.read_bytes(), project_notes)
+
     def test_upgrade_replaces_managed_skill_and_preserves_previous_copy(self):
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder)

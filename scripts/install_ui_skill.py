@@ -26,6 +26,7 @@ INSTALL_FILES = (
     Path(".agents/skills/ui-implementation/tools/check_run.py"),
     Path(".agents/skills/ui-acceptance/SKILL.md"),
 )
+ISSUE_LOG = Path("问题与报错日志.md")
 
 
 def project_path(project, relative):
@@ -91,6 +92,12 @@ def install(project, upgrade=False):
         else:
             pending[destination] = source
 
+    issue_log = project_path(project, ISSUE_LOG)
+    if issue_log.exists() and not issue_log.is_file():
+        raise ValueError(f"{ISSUE_LOG} 必须是普通文件")
+    if not issue_log.exists():
+        pending[issue_log] = (ROOT / ISSUE_LOG).read_bytes()
+
     for backup, content in backups.items():
         backup.parent.mkdir(parents=True, exist_ok=True)
         if not backup.exists():
@@ -118,6 +125,7 @@ def main():
     print(f"UI 实现规则已就绪：{agents}")
     print(f"实现 Skill：{agents.parent / SKILL / 'SKILL.md'}")
     print(f"验收 Skill：{agents.parent / '.agents/skills/ui-acceptance/SKILL.md'}")
+    print(f"问题与报错日志：{agents.parent / ISSUE_LOG}")
 
 
 if __name__ == "__main__":
