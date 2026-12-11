@@ -32,6 +32,9 @@ class SkillContractTests(unittest.TestCase):
             workbook.active.title = "已修复问题记录" if name == "repaired.xlsx" else "验收记录"
             workbook.active.append(["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"]
                                   if name == "repaired.xlsx" else ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"])
+            if name == "repaired.xlsx":
+                workbook.active.append(["修复结论", "", "本轮已完成并通过视觉复验的修复共 0 项。", "", "", ""])
+                workbook.active.add_image(SheetImage(str(self.output / "evidence/final-default.png")), "B2")
             workbook.save(self.output / name)
         (self.output / "design-export-manifest.json").write_text(json.dumps({"exports": []}), encoding="utf-8")
         self.data = self.make_valid_data()
@@ -55,6 +58,7 @@ class SkillContractTests(unittest.TestCase):
                 "target_id": target, "state_id": state, "status": "compared",
                 "runtime": "Chrome desktop", "viewport": "720x1200",
                 "reviewed_node_ids": ["title-node"], "unverified_node_ids": [],
+                "node_verdicts": [{"node_id": "title-node", "result": "matched", "issue_ids": []}],
                 "checks": {"node_ids": ["title-node"], "required": sorted(GATE.REVIEW_CHECKS),
                            "completed": sorted(GATE.REVIEW_CHECKS), "not_applicable": {}},
                 "evidence_by_node": [{"node_id": "title-node", "path": f"evidence/{evidence}"}],
@@ -63,7 +67,7 @@ class SkillContractTests(unittest.TestCase):
         comparisons = [review("web", "default", "module-default.png"),
                        review("web", "expanded", "module-expanded.png")]
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "project_root": "../project",
             "design": {
                 "figma_url": "https://figma.example/file/node",
@@ -83,7 +87,8 @@ class SkillContractTests(unittest.TestCase):
                 "reviews": [review("web", "default", "final-default.png"),
                             review("web", "expanded", "final-expanded.png")],
                 "unresolved": [], "skill_repairs": [], "repaired_issues_workbook": "repaired.xlsx",
-                "acceptance_workbook": "acceptance.xlsx",
+                "acceptance_workbook": "acceptance.xlsx", "unverified_ranges": [],
+                "repaired_overview_evidence": "evidence/final-default.png",
             },
         }
 
@@ -105,8 +110,23 @@ class SkillContractTests(unittest.TestCase):
                 self.assertEqual(self.validate(stage), [])
 
     def test_legacy_checklist_is_rejected(self):
-        self.data["schema_version"] = 1
-        self.assertTrue(any("schema_version 2" in error for error in self.validate("design")))
+        for version in (1, 2):
+            with self.subTest(version=version):
+                self.data["schema_version"] = version
+                self.assertTrue(any("schema_version 3" in error for error in self.validate("design")))
+
+    def test_every_reviewed_node_needs_an_explicit_match_or_difference_result(self):
+        self.data["modules"][0]["comparisons"][0].pop("node_verdicts")
+        errors = self.validate("implementation")
+        self.assertTrue(any("node_verdicts" in error for error in errors), errors)
+
+    def test_zero_repair_ledger_requires_an_embedded_page_screenshot(self):
+        self.data["final"]["source_sha256"] = GATE.source_digest(self.project, ["src/page.tsx"], [])
+        workbook = load_workbook(self.output / "repaired.xlsx")
+        workbook.active._images = []
+        workbook.save(self.output / "repaired.xlsx")
+        errors = self.validate("final")
+        self.assertTrue(any("零项修复表必须嵌入" in error for error in errors), errors)
 
     def test_visible_instance_child_cannot_be_skipped_from_module_mapping(self):
         child = copy.deepcopy(self.data["design"]["inventory"][0])
@@ -218,8 +238,11 @@ class SkillContractTests(unittest.TestCase):
         self.assertTrue(any("《已修复问题记录》工作簿" in error for error in errors), errors)
         comparison = self.output / "evidence/final-comparison.png"
         RasterImage.new("RGB", (200, 80), "white").save(comparison)
-        workbook = load_workbook(self.output / "repaired.xlsx")
+        workbook = Workbook()
+        workbook.active.title = "已修复问题记录"
+        workbook.active.append(["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
         workbook.active.append(["首页-标题", "修复前实际局部图", "修复后对照图", "[R-001] 标题位置偏差", "已修复", ""])
+        workbook.active.add_image(SheetImage(str(self.output / "evidence/module-default.png")), "B2")
         workbook.active.add_image(SheetImage(str(comparison)), "C2")
         workbook.save(self.output / "repaired.xlsx")
         self.assertEqual(self.validate("final"), [])
@@ -238,6 +261,7 @@ class SkillContractTests(unittest.TestCase):
         wrong_sheet.title = "已修复问题记录"
         wrong_sheet.append(["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
         wrong_sheet.append(["首页-标题", "修复前实际局部图", "修复后对照图", "[R-001] 标题位置偏差", "已修复", ""])
+        wrong_sheet.add_image(SheetImage(str(self.output / "evidence/module-default.png")), "B2")
         wrong_sheet.add_image(SheetImage(str(wrong_image)), "C2")
         wrong_workbook.save(self.output / "repaired.xlsx")
         errors = self.validate("final")
@@ -248,6 +272,7 @@ class SkillContractTests(unittest.TestCase):
         workbook.active.title = "已修复问题记录"
         workbook.active.append(["位置", "修复前", "修复后", "问题描述", "修复状态", "备注"])
         workbook.active.append(["首页-标题", "修复前实际局部图", "修复后对照图", "[R-001] 标题位置偏差", "已修复", ""])
+        workbook.active.add_image(SheetImage(str(self.output / "evidence/module-default.png")), "B2")
         workbook.active.add_image(SheetImage(str(comparison)), "C2")
         workbook.save(self.output / "repaired.xlsx")
         saved_visual = self.data["final"]["skill_repairs"][0].pop("visual_review")
@@ -262,22 +287,59 @@ class SkillContractTests(unittest.TestCase):
 
     def test_unresolved_issue_id_must_appear_in_acceptance_workbook(self):
         self.data["final"]["source_sha256"] = GATE.source_digest(self.project, ["src/page.tsx"], [])
-        self.data["final"]["unresolved"] = [{"id": "U-001", "reason": "缺少设计标注", "node_ids": ["title-node"]}]
-        self.assertTrue(any("验收工作簿" in error for error in self.validate("final")))
+        issue = {"id": "U-001", "result": "different", "status": "待修复",
+                 "reason": "标题位置与设计稿不一致", "node_ids": ["title-node"],
+                 "target_id": "web", "state_id": "default", "device": "PC", "priority": "P1",
+                 "screenshot": "evidence/finding.png"}
+        self.data["final"]["unresolved"] = [issue]
+        self.data["final"]["reviews"][0]["node_verdicts"] = [
+            {"node_id": "title-node", "result": "different", "issue_ids": ["U-001"]}]
+        finding = self.output / "evidence/finding.png"
+        RasterImage.new("RGB", (200, 80), "red").save(finding)
+        self.assertTrue(any("验收主表" in error for error in self.validate("final")))
         workbook = load_workbook(self.output / "acceptance.xlsx")
-        workbook.active["A2"] = "[U-001] 缺少设计标注"
+        workbook.active.append(["PC", "evidence/finding.png", "[U-001] 标题位置与设计稿不一致",
+                                "P1", "待修复", ""])
+        workbook.active.add_image(SheetImage(str(finding)), "B2")
         workbook.save(self.output / "acceptance.xlsx")
         self.assertEqual(self.validate("final"), [])
+
+        workbook.active["B2"] = None
+        workbook.save(self.output / "acceptance.xlsx")
+        self.assertEqual(self.validate("final"), [])
+
+        workbook = Workbook()
+        workbook.active.title = "验收记录"
+        workbook.active.append(["设备", "截图", "问题描述", "优先级", "验收状态", "备注"])
+        workbook.active.append(["PC", "evidence/finding.png", "[U-001] 标题位置与设计稿不一致",
+                                "P1", "待修复", ""])
+        workbook.save(self.output / "acceptance.xlsx")
+        self.assertTrue(any("截图”单元格必须嵌入" in error for error in self.validate("final")))
 
     def test_pending_skill_fix_is_kept_out_of_repaired_ledger(self):
         self.data["final"]["source_sha256"] = GATE.source_digest(self.project, ["src/page.tsx"], [])
         pending = {"id": "R-002", "status": "pending", "node_ids": ["title-node"],
                    "description": "标题视觉效果仍待确认", "reason": "设计稿和修复后页面尚未完成对照"}
         self.data["final"]["skill_repairs"] = [pending]
-        self.data["final"]["unresolved"] = [{"id": "R-002", "reason": pending["reason"],
-                                              "node_ids": ["title-node"]}]
+        final_review = self.data["final"]["reviews"][0]
+        final_review.update(status="unavailable", reason=pending["reason"],
+                            reviewed_node_ids=[], unverified_node_ids=["title-node"],
+                            node_verdicts=[{"node_id": "title-node", "result": "unverified",
+                                            "issue_ids": ["R-002"]}],
+                            evidence_by_node=[])
+        final_review["checks"]["node_ids"] = []
+        self.data["final"]["unverified_ranges"] = [
+            {"target_id": "web", "state_id": "default", "node_ids": ["title-node"],
+             "reason": pending["reason"]}]
+        issue = {"id": "R-002", "result": "unverified", "status": "待确认",
+                 "reason": pending["reason"], "node_ids": ["title-node"],
+                 "target_id": "web", "state_id": "default", "device": "PC", "priority": "待评估",
+                 "screenshot": "evidence/final-default.png"}
+        self.data["final"]["unresolved"] = [issue]
         acceptance = load_workbook(self.output / "acceptance.xlsx")
-        acceptance.active.append(["IOS", "", "[R-002] 标题视觉效果仍待确认", "待评估", "待确认", ""])
+        acceptance.active.append(["PC", "evidence/final-default.png", "[R-002] 标题视觉效果仍待确认",
+                                  "待评估", "待确认", ""])
+        acceptance.active.add_image(SheetImage(str(self.output / "evidence/final-default.png")), "B2")
         acceptance.save(self.output / "acceptance.xlsx")
         self.assertEqual(self.validate("final"), [])
 

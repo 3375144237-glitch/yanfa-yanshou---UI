@@ -15,6 +15,7 @@ INSTRUCTION_STATES = {"read", "empty", "unavailable", "not_applicable"}
 NODE_STATES = {"read", "unavailable", "not_applicable"}
 RENDER_MODES = {"code", "asset", "covered", "platform", "unresolved", "not_rendered"}
 REVIEW_CHECKS = {"presence", "content", "geometry", "layout", "layering", "assets", "text", "interaction", "continuity"}
+NODE_VERDICTS = {"matched", "different", "unverified"}
 
 
 def _relative_file(root, value, label, errors):
@@ -70,8 +71,8 @@ def _xlsx_text(path, label, errors):
         return ""
 
 
-def _xlsx_repair_table(path, label, errors):
-    """Read repaired issue rows and picture anchors without third-party modules."""
+def _xlsx_repair_table(path, label, errors, sheet_title="已修复问题记录"):
+    """Read a workbook table and picture anchors without third-party modules."""
     import xml.etree.ElementTree as ET
 
     if path is None:
@@ -90,15 +91,15 @@ def _xlsx_repair_table(path, label, errors):
                            for item in workbook_rels.findall("p:Relationship", ns)}
             target = None
             for sheet in workbook_root.findall("s:sheets/s:sheet", ns):
-                if sheet.get("name") == "已修复问题记录":
+                if sheet.get("name") == sheet_title:
                     target = rel_targets.get(sheet.get(f"{{{doc_rel_ns}}}id"))
                     break
             if not target:
-                errors.append(f"{label}: 缺少《已修复问题记录》工作表")
+                errors.append(f"{label}: 缺少“{sheet_title}”工作表")
                 return {}, set(), {}
             sheet_part = target.lstrip("/") if target.startswith("/") else posixpath.normpath(posixpath.join("xl", target))
             if sheet_part not in names:
-                errors.append(f"{label}: 找不到已修复问题主表 XML")
+                errors.append(f"{label}: 找不到“{sheet_title}”主表 XML")
                 return {}, set(), {}
             strings = []
             if "xl/sharedStrings.xml" in names:
@@ -177,8 +178,23 @@ def _xlsx_repair_table(path, label, errors):
                                                 image_payloads[anchor_key] = archive.read(media_part)
             return rows, image_anchors, image_payloads
     except (OSError, BadZipFile, KeyError, ValueError, ET.ParseError) as exc:
-        errors.append(f"{label}: 无法读取修复记录表和图片：{exc}")
+        errors.append(f"{label}: 无法读取工作表和图片：{exc}")
         return {}, set(), {}
+
+
+def _xlsx_sheet_names(path, label, errors):
+    import xml.etree.ElementTree as ET
+
+    if path is None:
+        return []
+    try:
+        with ZipFile(path) as archive:
+            root = ET.fromstring(archive.read("xl/workbook.xml"))
+            ns = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+            return [sheet.get("name", "") for sheet in root.findall("s:sheets/s:sheet", ns)]
+    except (OSError, BadZipFile, KeyError, ET.ParseError) as exc:
+        errors.append(f"{label}: 无法读取工作表列表：{exc}")
+        return []
 
 
 def _valid_image(path):
@@ -422,6 +438,41 @@ def _validate_review(review, label, expected_nodes, output_root, errors):
         missing = expected_nodes - set(reviewed) - set(unverified)
         extra = (set(reviewed) | set(unverified)) - expected_nodes
         errors.append(f"{label}: 必须覆盖该模块全部范围节点；缺少={sorted(missing)}，范围外={sorted(extra)}")
+    verdicts = review.get("node_verdicts")
+    verdict_ids = []
+    verdict_reviewed = set()
+    verdict_unverified = set()
+    if not isinstance(verdicts, list):
+        errors.append(f"{label}.node_verdicts: 每个节点必须明确标记 matched、different 或 unverified")
+        verdicts = []
+    for verdict_index, verdict in enumerate(verdicts):
+        verdict_label = f"{label}.node_verdicts[{verdict_index}]"
+        if not isinstance(verdict, dict) or not verdict.get("node_id"):
+            errors.append(f"{verdict_label}: 需要 node_id、result 和 issue_ids")
+            continue
+        node_id = verdict["node_id"]
+        result = verdict.get("result")
+        issue_ids = verdict.get("issue_ids")
+        verdict_ids.append(node_id)
+        if result not in NODE_VERDICTS:
+            errors.append(f"{verdict_label}.result: 只能是 matched、different 或 unverified")
+        elif result == "unverified":
+            verdict_unverified.add(node_id)
+        else:
+            verdict_reviewed.add(node_id)
+        if not isinstance(issue_ids, list) or any(not isinstance(issue_id, str) or not issue_id for issue_id in issue_ids):
+            errors.append(f"{verdict_label}.issue_ids: 必须是问题 ID 列表；无关联时用空列表")
+            issue_ids = []
+        if len(issue_ids) != len(set(issue_ids)):
+            errors.append(f"{verdict_label}.issue_ids: 问题 ID 不得重复")
+        if result == "matched" and issue_ids:
+            errors.append(f"{verdict_label}: matched 节点不能关联差异问题 ID")
+        if result == "different" and not issue_ids:
+            errors.append(f"{verdict_label}: different 节点必须关联至少一个问题 ID")
+    if len(verdict_ids) != len(set(verdict_ids)) or set(verdict_ids) != expected_nodes:
+        errors.append(f"{label}.node_verdicts: 必须为范围内每个节点提供唯一结论")
+    if verdict_reviewed != set(reviewed) or verdict_unverified != set(unverified):
+        errors.append(f"{label}.node_verdicts: matched/different 与 reviewed_node_ids、unverified 与 unverified_node_ids 必须一致")
     if status in {"compared", "partial"}:
         if not review.get("runtime") or not review.get("viewport"):
             errors.append(f"{label}: 已对照项须填写运行环境和视口")
@@ -484,9 +535,9 @@ def _validate_review(review, label, expected_nodes, output_root, errors):
 
 def validate(data, output_root, stage):
     errors = []
-    if not isinstance(data, dict) or data.get("schema_version") != 2:
+    if not isinstance(data, dict) or data.get("schema_version") != 3:
         version = data.get("schema_version") if isinstance(data, dict) else None
-        return [f"清单版本 {version!r} 不受支持；请复制当前 schema_version 2 模板重建，旧版宽松清单不能用于宣称完成"]
+        return [f"清单版本 {version!r} 不受支持；请复制当前 schema_version 3 模板重建，旧版清单缺少逐节点结论，不能用于宣称完成"]
 
     design = data.get("design")
     if not isinstance(design, dict):
@@ -701,27 +752,123 @@ def validate(data, output_root, stage):
         errors.append("final.unresolved: 必须是逐项记录列表")
         unresolved = []
     unresolved_ids = set()
+    unresolved_by_id = {}
     acceptance_book = _relative_file(output_root, final.get("acceptance_workbook"), "final.acceptance_workbook", errors)
     acceptance_text = _xlsx_text(acceptance_book, "final.acceptance_workbook", errors)
+    acceptance_sheet_names = _xlsx_sheet_names(acceptance_book, "final.acceptance_workbook", errors)
+    if acceptance_sheet_names != ["验收记录"]:
+        errors.append("final.acceptance_workbook: 只能包含一个“验收记录”工作表")
+    acceptance_rows, acceptance_image_anchors, acceptance_images = _xlsx_repair_table(
+        acceptance_book, "final.acceptance_workbook", errors, sheet_title="验收记录"
+    )
+    acceptance_headers = [acceptance_rows.get(1, {}).get(column, "") for column in range(1, 7)]
+    if acceptance_headers != ["设备", "截图", "问题描述", "优先级", "验收状态", "备注"]:
+        errors.append("final.acceptance_workbook: 主表六列必须依次为设备、截图、问题描述、优先级、验收状态、备注")
     for index, issue in enumerate(unresolved):
         label = f"final.unresolved[{index}]"
-        if not isinstance(issue, dict) or not issue.get("id") or not issue.get("reason"):
-            errors.append(f"{label}: 需要稳定 ID 和原因")
+        if (not isinstance(issue, dict) or not issue.get("id") or not issue.get("reason")
+                or issue.get("result") not in {"different", "unverified"}):
+            errors.append(f"{label}: 需要稳定 ID、原因以及 different/unverified 结论")
             continue
         if issue["id"] in unresolved_ids:
             errors.append(f"{label}: 问题 ID 重复")
         unresolved_ids.add(issue["id"])
+        unresolved_by_id[issue["id"]] = issue
+        expected_status = "待修复" if issue["result"] == "different" else "待确认"
+        if issue.get("status") != expected_status:
+            errors.append(f"{label}.status: {issue['result']} 项必须标为“{expected_status}”")
+        if (issue.get("target_id"), issue.get("state_id")) not in expected_pairs:
+            errors.append(f"{label}: 必须关联清单中已声明的目标和状态")
         if issue["id"] not in acceptance_text:
             errors.append(f"{label}: 问题 ID 未出现在 UI 验收工作簿中")
         if not isinstance(issue.get("node_ids"), list) or not set(issue["node_ids"]).issubset(scope):
             errors.append(f"{label}.node_ids: 必须映射到清单中的节点")
+        row_matches = [(row_number, cells) for row_number, cells in acceptance_rows.items()
+                       if row_number > 1 and f"[{issue['id']}]" in str(cells.get(3, ""))]
+        if len(row_matches) != 1:
+            errors.append(f"{label}: 验收主表中必须且只能有一行描述该问题 ID")
+            continue
+        row_number, cells = row_matches[0]
+        if cells.get(1, "") != issue.get("device", ""):
+            errors.append(f"{label}: 验收主表设备与清单不一致")
+        if cells.get(4, "") != issue.get("priority", ""):
+            errors.append(f"{label}: 验收主表优先级与清单不一致")
+        if cells.get(5, "") != expected_status:
+            errors.append(f"{label}: 验收主表状态必须为“{expected_status}”")
+        screenshot_ref = issue.get("screenshot")
+        if issue["result"] == "different" or screenshot_ref:
+            screenshot_path = _relative_file(output_root, screenshot_ref,
+                                             f"{label}.screenshot", errors)
+            if screenshot_path and not _valid_image(screenshot_path):
+                errors.append(f"{label}.screenshot: 必须是可读取的局部截图")
+            if screenshot_path and (row_number, 2) not in acceptance_image_anchors:
+                errors.append(f"{label}: 验收表“截图”单元格必须嵌入对应局部图片")
+            elif screenshot_path and acceptance_images.get((row_number, 2)) != screenshot_path.read_bytes():
+                errors.append(f"{label}: 验收表嵌入图片必须与清单引用的局部截图完全一致")
+        elif issue["result"] == "unverified":
+            errors.append(f"{label}: 未验收项须填写可用的局部截图或在原因中说明无法采集")
+    referenced_issue_ids = set()
+    for row_number, cells in acceptance_rows.items():
+        if row_number == 1:
+            continue
+        description = str(cells.get(3, ""))
+        row_issue_ids = re.findall(r"\[([^\]]+)\]", description)
+        for issue_id in row_issue_ids:
+            if issue_id not in unresolved_ids:
+                errors.append(f"验收工作簿第 {row_number} 行含未登记的问题 ID {issue_id}")
+        if row_issue_ids:
+            referenced_issue_ids.update(row_issue_ids)
+    if referenced_issue_ids != unresolved_ids:
+        errors.append("final.unresolved 与验收主表问题 ID 必须完全一致")
+
+    verdict_issue_refs = set()
+    for review in final_reviews:
+        if not isinstance(review, dict):
+            continue
+        for verdict in review.get("node_verdicts", []):
+            if not isinstance(verdict, dict) or verdict.get("result") == "matched":
+                continue
+            node_id = verdict.get("node_id")
+            result = verdict.get("result")
+            issue_ids = verdict.get("issue_ids", [])
+            if result == "different" and not issue_ids:
+                errors.append(f"final.reviews: {node_id} 的 different 结论必须关联问题 ID")
+            for issue_id in issue_ids:
+                verdict_issue_refs.add(issue_id)
+                issue = unresolved_by_id.get(issue_id)
+                if not issue:
+                    errors.append(f"final.reviews: 节点 {node_id} 引用了未登记问题 {issue_id}")
+                    continue
+                if issue.get("result") != result:
+                    errors.append(f"final.reviews: 问题 {issue_id} 的结论与节点 {node_id} 不一致")
+                if (issue.get("target_id"), issue.get("state_id")) != (review.get("target_id"), review.get("state_id")):
+                    errors.append(f"final.reviews: 问题 {issue_id} 的目标/状态与节点复核不一致")
+                if node_id not in issue.get("node_ids", []):
+                    errors.append(f"final.unresolved[{issue_id}].node_ids: 必须包含关联节点 {node_id}")
+    if verdict_issue_refs != unresolved_ids:
+        errors.append("final.unresolved 与逐节点 different/unverified 结论关联的问题 ID 必须完全一致")
     unverified_final = {node_id for review in final_reviews if isinstance(review, dict)
                        for node_id in review.get("unverified_node_ids", [])}
-    documented_unverified = {node_id for issue in unresolved if isinstance(issue, dict)
-                             for node_id in issue.get("node_ids", [])}
-    if unverified_final - documented_unverified:
-        errors.append("final.unresolved: 每个未验收节点都必须关联到覆盖汇总/验收台账；缺少 "
-                      + ", ".join(sorted(unverified_final - documented_unverified)))
+    unverified_ranges = final.get("unverified_ranges")
+    if not isinstance(unverified_ranges, list):
+        errors.append("final.unverified_ranges: 未验收范围须逐目标/状态记录原因和节点")
+        unverified_ranges = []
+    documented_unverified = set()
+    for index, item in enumerate(unverified_ranges):
+        label = f"final.unverified_ranges[{index}]"
+        if (not isinstance(item, dict) or not item.get("reason")
+                or (item.get("target_id"), item.get("state_id")) not in expected_pairs
+                or not isinstance(item.get("node_ids"), list)):
+            errors.append(f"{label}: 需要有效目标/状态、节点 ID 列表和原因")
+            continue
+        node_ids = set(item["node_ids"])
+        if not node_ids.issubset(scope):
+            errors.append(f"{label}.node_ids: 节点必须属于设计范围")
+        if node_ids & documented_unverified:
+            errors.append(f"{label}.node_ids: 未验收节点不能重复登记")
+        documented_unverified.update(node_ids)
+    if documented_unverified != unverified_final:
+        errors.append("final.unverified_ranges 必须且只能覆盖所有未验收节点")
     repairs = final.get("skill_repairs")
     if not isinstance(repairs, list):
         errors.append("final.skill_repairs: 必须列出本轮 Skill 修复的唯一问题 ID；无修复时用空列表")
@@ -732,6 +879,17 @@ def validate(data, output_root, stage):
     repaired_rows, repaired_image_anchors, repaired_images = _xlsx_repair_table(
         repaired_book, "final.repaired_issues_workbook", errors
     )
+    completed_repairs = [repair for repair in repairs
+                         if isinstance(repair, dict) and repair.get("status") == "repaired"]
+    if not completed_repairs:
+        if "0 项" not in repaired_text:
+            errors.append("final.repaired_issues_workbook: 修复数量为零时，主表结论必须明确写出“0 项”")
+        overview = _relative_file(output_root, final.get("repaired_overview_evidence"),
+                                  "final.repaired_overview_evidence", errors)
+        if overview and not _valid_image(overview):
+            errors.append("final.repaired_overview_evidence: 必须是可读取的页面截图")
+        if overview and not any(payload == overview.read_bytes() for payload in repaired_images.values()):
+            errors.append("final.repaired_issues_workbook: 零项修复表必须嵌入 final.repaired_overview_evidence 页面截图")
     for index, repair in enumerate(repairs):
         label = f"final.skill_repairs[{index}]"
         if not isinstance(repair, dict) or not repair.get("id") or repair.get("status") not in {"repaired", "pending"}:
@@ -846,15 +1004,24 @@ def validate(data, output_root, stage):
                                  if isinstance(item, dict) and item.get("node_id") in node_ids}
                 if visual.get("actual_evidence") not in runtime_paths:
                     errors.append(f"{label}.visual_review.actual_evidence: 必须引用对应最终运行状态的节点实采图")
-            if workbook_row is not None and (workbook_row, 3) not in repaired_image_anchors:
-                errors.append(f"{label}: “修复后”单元格必须嵌入设计稿与实际运行结果的对照图")
-            elif workbook_row is not None and comparison_path:
-                if repaired_images.get((workbook_row, 3)) != comparison_path.read_bytes():
+            if workbook_row is not None:
+                if (workbook_row, 2) not in repaired_image_anchors:
+                    errors.append(f"{label}: “修复前”单元格必须嵌入本轮前的实际局部截图")
+                elif before_path and repaired_images.get((workbook_row, 2)) != before_path.read_bytes():
+                    errors.append(f"{label}: “修复前”单元格图片必须与 before_evidence 完全一致")
+                if (workbook_row, 3) not in repaired_image_anchors:
+                    errors.append(f"{label}: “修复后”单元格必须嵌入设计稿与实际运行结果的对照图")
+                elif comparison_path and repaired_images.get((workbook_row, 3)) != comparison_path.read_bytes():
                     errors.append(f"{label}: “修复后”单元格图片必须与 visual_review.comparison_evidence 完全一致")
         elif not repair.get("reason"):
             errors.append(f"{label}.reason: pending 项说明证据或复验缺口")
     for row_number, cells in repaired_rows.items():
         if row_number == 1 or not any(cells.values()):
+            continue
+        if not re.search(r"\[[^\]]+\]", str(cells.get(4, ""))):
+            row_text = " ".join(str(value) for value in cells.values())
+            if "修复结论" not in row_text and "页面对照样例（不计为修复项）" not in row_text:
+                errors.append(f"《已修复问题记录》主表第 {row_number} 行缺少稳定问题 ID 或明确的非问题说明")
             continue
         matched = any(isinstance(repair, dict) and repair.get("status") == "repaired"
                       and str(repair.get("id")) in " ".join(str(value) for value in cells.values())
