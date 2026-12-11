@@ -258,8 +258,10 @@ class InstallationTests(unittest.TestCase):
             self.assertTrue((skill / "COPY-CLASSIFICATION.md").is_file())
             checklist_template = skill / "templates/run-checklist.json"
             self.assertTrue(checklist_template.is_file())
-            self.assertEqual(json.loads(checklist_template.read_text(encoding="utf-8"))["schema_version"], 3)
+            self.assertEqual(json.loads(checklist_template.read_text(encoding="utf-8"))["schema_version"], 4)
             self.assertTrue((skill / "tools/check_run.py").is_file())
+            for name in ("workflow.py", "design_contract.py", "run_ui.py"):
+                self.assertTrue((skill / "tools" / name).is_file())
             self.assertTrue((project / ".agents/skills/ui-acceptance/SKILL.md").is_file())
             self.assertIn(b"check_run.py", installed)
             self.assertIn("自动复验通过仍标待验证".encode(), installed)
