@@ -13,9 +13,9 @@ RULE = f"""{START}
 ## 按设计实现 UI
 
 - 新建或修改 UI 前，先读 [UI 实现规则]({SKILL.as_posix()}/SKILL.md) 和《问题与报错日志.md》，再读取 Figma 画板、评论及项目组件与平台规范。
-- 使用 schema_version 4。逐页面、状态和节点建立范围，缺省结论为未验收；从实际逐项 checks 计算节点和父级完成状态，不能直接填写总体通过或 resolved/repaired。
-- 使用随附 `tools/run_ui.py` 留存源码快照、生成同尺寸对照、记录逐项差异并统一出表。自动复验通过仍标待验证；只有源码变化、同条件设计对照及原始基线回归均通过才计已修复。两表必须嵌图，临时出表脚本不能代替最终入口。
-- 公共组件记录全部页面实例和依赖。改动使受影响证据失效；未改动模块可复用同条件且依赖哈希一致的逐项证据。每阶段运行 `tools/check_run.py`；旧版清单、遗留差异和未验收范围不能宣称全部完成。
+- 清单使用 schema_version 3；逐设计节点映射代码或素材，逐目标状态逐节点记录 matched/different/unverified。确认差异必须关联验收行和嵌入的对应局部截图。图片只允许对应 Figma 中明确设置导出属性的节点，未授权切图不能作为实现。
+- 修复记录只有在同条件属性复验通过、最终运行截图与设计稿逐项对照吻合，且并排对照图嵌入“修复后”单元格后才能标为已修复；自动复验通过仍标待验证。final 门禁核对节点级视觉复核、运行证据、图片内容与表格状态。
+- 按设计清单、分模块运行对照、最终验收三阶段执行，每阶段运行随附 `tools/check_run.py`；门禁通过前不跳步。旧版清单不能用于宣称完成。
 - 页面可运行后，用已安装的 [UI 验收规则]({Path('.agents/skills/ui-acceptance').as_posix()}/SKILL.md) 独立验收。最终回复主动总结阶段状态、逐节点覆盖数、未验收项和证据，不等用户追问。
 {END}
 """
@@ -24,10 +24,6 @@ INSTALL_FILES = (
     Path(".agents/skills/ui-implementation/COPY-CLASSIFICATION.md"),
     Path(".agents/skills/ui-implementation/templates/run-checklist.json"),
     Path(".agents/skills/ui-implementation/tools/check_run.py"),
-    Path(".agents/skills/ui-implementation/tools/design_contract.py"),
-    Path(".agents/skills/ui-implementation/tools/workflow.py"),
-    Path(".agents/skills/ui-implementation/tools/run_ui.py"),
-    Path(".agents/skills/ui-implementation/references/workflow.md"),
     Path(".agents/skills/ui-acceptance/SKILL.md"),
 )
 ISSUE_LOG = Path("问题与报错日志.md")
